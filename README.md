@@ -67,26 +67,38 @@ npm start
                                                        └─ data/pixelworld.db（所有数据）
 ```
 
-### 步骤
+### 最省事：一条命令上线
+
+```bash
+npm run online
+```
+
+`scripts/online.cjs` 会替你完成：检查/启动本机后端（带 `TRUST_PROXY=1`，数据仍只写本机 `data/pixelworld.db`）→ 用 **tunnelmole** 建一条公网 HTTPS 隧道 → 把新地址写入 `web/config.js` 并自动 commit + push（GitHub Pages 约 1 分钟重新部署）→ 打印 Pages 地址并保持运行。
+按 `Ctrl+C` 停止后公网访问断开，但本地数据和 Pages 页面都还在；下次再运行 `npm run online` 即可（隧道域名变了会自动更新并推送）。
+免费临时隧道不保证长期稳定与带宽；要固定域名请用 cloudflared named tunnel / frp / cpolar 等持久方案，把固定地址填进 `web/config.js`。
+
+### 手动步骤（原理）
+
+```
+玩家浏览器 ──打开──▶ https://ccief.github.io/pixelworld/   （GitHub Pages，只有静态 web/）
+       │
+       └── fetch(HTTPS) ──▶ https://<内网穿透域名> ──▶ 你电脑上的 server（127.0.0.1:8787）
+                                                       └─ data/pixelworld.db（所有数据）
+```
 
 1. **推送仓库到 GitHub**（`main` 分支）。仓库已带 `.github/workflows/pages.yml`。
 2. 仓库 **Settings → Pages → Source** 选 **GitHub Actions**。之后每次 push 会把 `web/` 发布出来。
 3. **在你自己电脑上启动后端**：
    ```bash
-   npm start          # 监听 8787，数据写入 data/pixelworld.db
+   TRUST_PROXY=1 npm start    # 监听 8787，数据写入 data/pixelworld.db
    ```
 4. **用内网穿透把 8787 暴露成 HTTPS 地址**（Pages 是 https，后端也必须是 https，否则会被浏览器当作混合内容拦截）：
    ```bash
-   # 任选其一，示例：
-   cloudflared tunnel --url http://localhost:8787
-   # 或 cpolar http 8787 / frp / ngrok ...
+   npx --yes tunnelmole 8787
+   # 或 cloudflared tunnel --url http://localhost:8787 / cpolar http 8787 / frp ...
    ```
    记下穿透工具给出的 `https://xxxx` 地址。**数据仍然只存在你电脑的 `data/pixelworld.db`，穿透只是转发请求。**
-   若穿透工具会附带真实 IP 头（如 `X-Forwarded-For`），建议带 `TRUST_PROXY=1` 启动，限流才能按真实 IP 生效：
-   ```bash
-   TRUST_PROXY=1 npm start                     # Git Bash / Linux / macOS
-   $env:TRUST_PROXY="1"; npm start             # PowerShell
-   ```
+   `TRUST_PROXY=1` 会依次信任 `X-Forwarded-For`、`Cf-Connecting-IP`、`X-Real-IP` 作为客户端 IP，让限流按真实访客计算；若穿透不传这些头，则退回为按来源地址（所有访客共用本机桶）。
 5. **把后端地址告诉前端**（二选一）：
    - 改 `web/config.js` 再 push（对所有访客生效，推荐）：
      ```js
@@ -137,6 +149,8 @@ server/
   db.js         node:sqlite 建表、事务、旧结构升级检查
   config.js     ★ 经济数值 / 调色板 / 临时账号有效期
   errors.js     HttpError
+scripts/
+  online.cjs    一键上线：启动后端 + tunnelmole 隧道 + 同步 web/config.js 并 push
 web/            ★ 纯静态前端（GitHub Pages 站点根目录）
   index.html / style.css / app.js / config.js / favicon.svg
 data/           运行时生成（已 .gitignore），所有业务数据都在这里
