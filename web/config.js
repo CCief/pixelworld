@@ -1,6 +1,6 @@
 // 方案 A（GitHub Pages 静态前端 + 本机后端）：
 //   把下面的地址改成你本机后端经内网穿透暴露出来的 HTTPS 地址，例如：
-//   window.PIXELWORLD_API_BASE = "https://4dzjvo-ip-223-166-250-135.tunnelmole.net";
+//   window.PIXELWORLD_API_BASE = "https://pixelworld.example.com";
 //   末尾不要加斜杠。所有账号/积分/像素数据都存在后端本机的 data/pixelworld.db，不经过任何云数据库。
 //
 // 当前值 = 本机 8787 端口经 tunnelmole 临时暴露的公网地址（2026-12-23 上线时生成）。
@@ -9,4 +9,4 @@
 //
 // 留空表示使用当前站点同源：本机直接打开 http://localhost:8787 时会自动走同源，不受这里影响；
 // 若把整个网站（前后端）通过内网穿透对外提供，也保持留空即可。
-window.PIXELWORLD_API_BASE = "https://nky8z5-ip-223-166-250-135.tunnelmole.net";
+window.PIXELWORLD_API_BASE = "https://4dzjvo-ip-223-166-250-135.tunnelmole.net";

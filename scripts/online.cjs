@@ -79,7 +79,7 @@ function updateConfigAndPush(url) {
   try {
     const before = readFileSync(CONFIG_FILE, 'utf8');
     const after = before.replace(
-      /window\.PIXELWORLD_API_BASE\s*=\s*"[^"]*"\s*;/,
+      /^window\.PIXELWORLD_API_BASE\s*=\s*"[^"]*"\s*;/m,
       `window.PIXELWORLD_API_BASE = "${url}";`
     );
     if (after !== before) {
