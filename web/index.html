@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#070a12">
+  <meta name="description" content="PixelWorld —— 一亿 × 一亿的多人公共像素画布。用积分绘制像素、叠加护盾，和所有人一起争夺这片无限画布。">
+  <title>PixelWorld · 亿万像素画布</title>
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <svg class="brand-logo" viewBox="0 0 36 36" aria-hidden="true">
+        <rect width="36" height="36" rx="9" fill="#0b1120"/>
+        <rect x="5" y="5" width="8" height="8" rx="1.5" fill="#5eead4"/>
+        <rect x="14" y="5" width="8" height="8" rx="1.5" fill="#38bdf8"/>
+        <rect x="23" y="5" width="8" height="8" rx="1.5" fill="#818cf8"/>
+        <rect x="5" y="14" width="8" height="8" rx="1.5" fill="#34d399"/>
+        <rect x="14" y="14" width="8" height="8" rx="1.5" fill="#f8fafc"/>
+        <rect x="23" y="14" width="8" height="8" rx="1.5" fill="#fb7185"/>
+        <rect x="5" y="23" width="8" height="8" rx="1.5" fill="#fbbf24"/>
+        <rect x="14" y="23" width="8" height="8" rx="1.5" fill="#a78bfa"/>
+        <rect x="23" y="23" width="8" height="8" rx="1.5" fill="#2dd4bf"/>
+      </svg>
+      <div class="brand-text">
+        <h1>PIXEL WORLD</h1>
+        <p>一亿 × 一亿 的公共像素画布</p>
+      </div>
+    </div>
+    <div class="topbar-right" id="authArea"><!-- JS 渲染登录态 --></div>
+  </header>
+
+  <main id="stage">
+    <canvas id="canvas" aria-label="像素画布" data-tool="paint"></canvas>
+
+    <div id="banner" class="banner hidden" role="alert">
+      <span id="bannerText"></span>
+      <div class="banner-actions">
+        <button type="button" class="btn btn-small btn-ghost" id="bannerRetry">重试</button>
+        <button type="button" class="btn btn-small btn-primary" id="bannerConfig">配置后端</button>
+      </div>
+    </div>
+
+    <section class="hud jump-card" aria-label="坐标跳转">
+      <div class="hud-title">坐标跳转</div>
+      <form id="jumpForm" class="jump-form" autocomplete="off">
+        <label class="coord-field"><span>X</span><input id="jumpX" inputmode="numeric" placeholder="0-99999999" maxlength="13"></label>
+        <label class="coord-field"><span>Y</span><input id="jumpY" inputmode="numeric" placeholder="0-99999999" maxlength="13"></label>
+        <button type="submit" class="btn btn-small btn-primary">跳转</button>
+      </form>
+      <p class="hud-hint">画布范围 0 ~ 99,999,999 · 拖动平移 · 滚轮缩放</p>
+    </section>
+
+    <section class="hud inspector" aria-label="像素信息">
+      <div class="insp-empty" id="inspectorEmpty">把鼠标移到画布上查看像素</div>
+      <div class="insp-body hidden" id="inspectorBody">
+        <span class="insp-swatch empty" id="inspSwatch" aria-hidden="true"></span>
+        <div class="insp-info">
+          <div class="insp-line1"><span id="inspOwner" class="insp-owner">空地</span><span id="inspShields" class="shield-badge hidden"></span></div>
+          <div class="insp-line2"><span id="inspCoords" class="mono"></span><span id="inspColorText"></span></div>
+        </div>
+      </div>
+      <div class="insp-hint" id="inspectorHint">点击画布落笔</div>
+    </section>
+
+    <section class="hud palette-bar" aria-label="工具与颜色">
+      <div class="tool-switch" role="tablist" aria-label="选择工具">
+        <button type="button" class="tool-btn active" data-tool="paint" role="tab" aria-selected="true" title="绘制 / 改色：每次 1 积分">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+          <span>绘制</span><span class="cost" id="paintCostLabel">1 积分</span>
+        </button>
+        <button type="button" class="tool-btn" data-tool="protect" role="tab" aria-selected="false" title="给属于自己的像素叠加护盾：每层 1 积分">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/></svg>
+          <span>护盾</span><span class="cost" id="shieldCostLabel">1 积分</span>
+        </button>
+      </div>
+      <div class="palette-wrap">
+        <div class="palette" id="palette" aria-label="16 种颜色"></div>
+        <div class="palette-label">
+          <span class="color-preview" id="colorPreview"></span>
+          <span id="colorName">白</span>
+          <span id="colorHex" class="mono">#FFFFFF</span>
+        </div>
+      </div>
+    </section>
+
+    <div class="hud view-controls" aria-label="视图控制">
+      <button type="button" class="icon-btn" id="zoomIn" title="放大" aria-label="放大">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+      </button>
+      <div class="zoom-label" id="zoomLabel" aria-live="off">×8</div>
+      <button type="button" class="icon-btn" id="zoomOut" title="缩小" aria-label="缩小">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M5 12h14"/></svg>
+      </button>
+      <button type="button" class="icon-btn" id="resetView" title="回到画布中心" aria-label="回到画布中心">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg>
+      </button>
+      <button type="button" class="icon-btn" id="openHelp" title="玩法说明" aria-label="玩法说明">?</button>
+    </div>
+  </main>
+
+  <div id="toasts" class="toasts" aria-live="polite"></div>
+
+  <!-- 临时注册 -->
+  <div class="modal-backdrop hidden" id="registerModal" role="dialog" aria-modal="true" aria-labelledby="registerTitle">
+    <div class="modal">
+      <button type="button" class="modal-close" data-close-modal aria-label="关闭">&times;</button>
+      <div class="modal-head">
+        <h2 id="registerTitle">临时注册</h2>
+        <p class="lead">不用密码、不用邮箱。填个昵称（或留空随机生成），马上就能在画布上落笔。</p>
+      </div>
+      <form id="registerForm" novalidate>
+        <label class="field"><span>昵称（可选）</span><input id="regUsername" name="username" type="text" maxlength="16" autocomplete="off" placeholder="留空随机生成；2~16 位中文、字母、数字"></label>
+        <div id="registerError" class="form-error hidden" role="alert"></div>
+        <button type="submit" class="btn btn-primary btn-block" id="registerSubmit">开始绘制</button>
+      </form>
+      <div class="modal-foot">
+        <p>临时账号 <b id="regTtlText">7 天</b>后自动过期，到期后不能操作，像素仍会保留。</p>
+        <p>登录凭据只保存在浏览器本地，清缓存、换设备或退出后无法找回。</p>
+      </div>
+    </div>
+  </div>
+
+  <!-- 玩法说明 / 后端设置 -->
+  <div class="modal-backdrop hidden" id="helpModal" role="dialog" aria-modal="true" aria-labelledby="helpTitle">
+    <div class="modal modal-wide">
+      <button type="button" class="modal-close" data-close-modal aria-label="关闭">&times;</button>
+      <h2 id="helpTitle">怎么玩</h2>
+      <p class="lead">这里没有管理员，只有一套对所有人生效的积分与护盾规则。</p>
+      <p class="stats-line" id="myStats">尚未登录。</p>
+      <ol class="rules" id="rulesList"></ol>
+      <div class="server-config">
+        <h3>后端服务器设置</h3>
+        <p class="muted">GitHub Pages 只托管静态页面；账号、积分、像素、护盾等全部数据都保存在你自己后端的本机文件 <code>data/pixelworld.db</code> 里。把内网穿透提供的 HTTPS 后端地址填在这里即可（留空表示使用当前站点同源）。</p>
+        <form id="apiForm" class="api-form" autocomplete="off">
+          <input id="apiBaseInput" type="url" placeholder="https://your-backend.example.com" spellcheck="false">
+          <button type="submit" class="btn btn-small btn-primary">保存并重连</button>
+        </form>
+        <p class="hud-hint" id="apiStatusText"></p>
+      </div>
+    </div>
+  </div>
+
+  <!-- 通用确认框 -->
+  <div class="modal-backdrop hidden" id="confirmModal" role="alertdialog" aria-modal="true" aria-labelledby="confirmTitle" aria-describedby="confirmMessage">
+    <div class="modal modal-small">
+      <h2 id="confirmTitle">确认操作</h2>
+      <p class="confirm-message" id="confirmMessage"></p>
+      <div class="confirm-actions">
+        <button type="button" class="btn btn-ghost" id="confirmCancel">取消</button>
+        <button type="button" class="btn btn-primary" id="confirmOk">继续</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="config.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

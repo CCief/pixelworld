@@ -1,0 +1,309 @@
+import { spawn } from 'node:child_process';
+import { mkdtempSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
+import assert from 'node:assert/strict';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const root = path.resolve(__dirname, '..');
+const dataDir = mkdtempSync(path.join(os.tmpdir(), 'pixelworld-test-'));
+const port = 0;
+
+const child = spawn(process.execPath, ['--no-warnings', path.join(root, 'server', 'index.js')], {
+  env: { ...process.env, PORT: String(port), HOST: '127.0.0.1', DATA_DIR: dataDir },
+  stdio: ['ignore', 'pipe', 'pipe'],
+});
+
+let base = '';
+let serverErr = '';
+child.stderr.on('data', (d) => {
+  serverErr += d.toString();
+});
+
+function waitForServer() {
+  return new Promise((resolve, reject) => {
+    let out = '';
+    const timer = setTimeout(() => reject(new Error(`server start timeout\n${out}\n${serverErr}`)), 10000);
+    child.stdout.on('data', (d) => {
+      out += d.toString();
+      const m = /Local:\s+http:\/\/localhost:(\d+)/.exec(out);
+      if (m) {
+        clearTimeout(timer);
+        base = `http://127.0.0.1:${m[1]}`;
+        resolve();
+      }
+    });
+    child.on('exit', (code) => {
+      clearTimeout(timer);
+      reject(new Error(`server exited early (${code})\n${out}\n${serverErr}`));
+    });
+  });
+}
+
+async function call(method, p, { token, body } = {}) {
+  const headers = {};
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const res = await fetch(base + p, {
+    method,
+    headers,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  let data = null;
+  try {
+    data = await res.json();
+  } catch {
+    /* non-JSON */
+  }
+  return { status: res.status, data, headers: res.headers };
+}
+
+let passed = 0;
+function ok(name, cond, detail) {
+  assert.ok(cond, `${name}${detail !== undefined ? ` -> ${JSON.stringify(detail)}` : ''}`);
+  passed++;
+  console.log(`  ok  ${name}`);
+}
+
+try {
+  await waitForServer();
+  console.log(`server ready at ${base} (temp data: ${dataDir})`);
+
+  // ---- meta & static ----
+  let tempTtlMs = 0;
+  {
+    const { status, data, headers } = await call('GET', '/api/meta');
+    ok('meta 200', status === 200);
+    ok('CORS enabled', headers.get('access-control-allow-origin') === '*');
+    ok('world is 1e8 x 1e8', data.worldSize === 100000000 && data.chunksPerAxis === 100000000 / data.chunkSize);
+    ok('16 colors', Array.isArray(data.colors) && data.colors.length === 16);
+    ok('economy defaults', data.startPoints === 20 && data.paintCost === 1 && data.shieldCost === 1 && data.pointCap === 100);
+    ok('temp account ttl exposed (7 days)', data.tempTtlMs === 7 * 86400000 && data.guestTtlMs === undefined, data.tempTtlMs);
+    tempTtlMs = data.tempTtlMs;
+  }
+
+  // ---- temp registration (no password, username optional) ----
+  const suffix = Math.random().toString(36).slice(2, 7);
+  const regA = await call('POST', '/api/register', { body: { username: `A_${suffix}` } });
+  ok('temp register A 201 (no password needed)', regA.status === 201, regA.data);
+  const tokenA = regA.data.token;
+  const idA = regA.data.user.id;
+  ok('A starts with 20 points', regA.data.user.points === 20);
+  ok('A is marked as temp account', regA.data.user.isTemp === true && regA.data.user.isGuest === undefined);
+  ok('A has expiry ~ 7 days from now', Math.abs(regA.data.user.expiresAt - (Date.now() + tempTtlMs)) < 60_000, regA.data.user.expiresAt);
+  ok('register response has token & stats', typeof tokenA === 'string' && regA.data.user.stats.pixels === 0);
+
+  const regB = await call('POST', '/api/register', { body: { username: `B_${suffix}` } });
+  ok('temp register B 201', regB.status === 201, regB.data);
+  const tokenB = regB.data.token;
+  const idB = regB.data.user.id;
+
+  {
+    const auto1 = await call('POST', '/api/register', { body: { username: '' } });
+    ok('blank username -> random temp username', auto1.status === 201 && /^游客[0-9a-f]{5}$/.test(auto1.data.user.username) && auto1.data.user.isTemp === true, auto1.data && auto1.data.user);
+    const auto2 = await call('POST', '/api/register', { body: {} });
+    ok('missing username -> random temp username', auto2.status === 201 && /^游客[0-9a-f]{5}$/.test(auto2.data.user.username), auto2.data && auto2.data.user);
+    ok('two random registrations get different names', auto1.data.user.username !== auto2.data.user.username);
+
+    const dup = await call('POST', '/api/register', { body: { username: `a_${suffix}` } });
+    ok('duplicate nickname rejected (case-insensitive)', dup.status === 409 && dup.data.error.code === 'USERNAME_TAKEN', dup.data);
+    const shortName = await call('POST', '/api/register', { body: { username: 'a' } });
+    ok('too-short nickname rejected', shortName.status === 400 && shortName.data.error.code === 'INVALID_USERNAME', shortName.data);
+    const longName = await call('POST', '/api/register', { body: { username: 'x'.repeat(17) } });
+    ok('too-long nickname rejected', longName.status === 400 && longName.data.error.code === 'INVALID_USERNAME', longName.data);
+    const badName = await call('POST', '/api/register', { body: { username: 'bad name!' } });
+    ok('invalid chars nickname rejected', badName.status === 400 && badName.data.error.code === 'INVALID_USERNAME', badName.data);
+
+    const oldLogin = await call('POST', '/api/login', { body: { username: `A_${suffix}`, password: 'secret123' } });
+    ok('old /api/login endpoint removed', oldLogin.status === 404 && oldLogin.data.error.code === 'NOT_FOUND', oldLogin.data);
+    const oldGuest = await call('POST', '/api/guest', { body: {} });
+    ok('old /api/guest endpoint removed', oldGuest.status === 404 && oldGuest.data.error.code === 'NOT_FOUND', oldGuest.data);
+  }
+
+  // ---- paint ----
+  const X = 50_000_000;
+  const Y = 50_000_000;
+  const CHUNK = 64;
+  const cx = Math.floor(X / CHUNK);
+  const cy = Math.floor(Y / CHUNK);
+
+  {
+    const unauth = await call('POST', '/api/paint', { body: { x: X, y: Y, color: 5 } });
+    ok('paint without temp account -> 401', unauth.status === 401 && unauth.data.error.code === 'UNAUTHORIZED', unauth.data);
+    const outOfRange = await call('POST', '/api/paint', { token: tokenA, body: { x: 100_000_000, y: 0, color: 5 } });
+    ok('x = 1e8 rejected', outOfRange.status === 400 && outOfRange.data.error.code === 'INVALID_COORDS', outOfRange.data);
+    const negative = await call('POST', '/api/paint', { token: tokenA, body: { x: -1, y: 0, color: 5 } });
+    ok('negative coord rejected', negative.status === 400 && negative.data.error.code === 'INVALID_COORDS', negative.data);
+    const badColor = await call('POST', '/api/paint', { token: tokenA, body: { x: X, y: Y, color: 16 } });
+    ok('color 16 rejected', badColor.status === 400 && badColor.data.error.code === 'INVALID_COLOR', badColor.data);
+    const frac = await call('POST', '/api/paint', { token: tokenA, body: { x: 1.5, y: 0, color: 5 } });
+    ok('fractional coord rejected', frac.status === 400 && frac.data.error.code === 'INVALID_COORDS', frac.data);
+  }
+
+  const first = await call('POST', '/api/paint', { token: tokenA, body: { x: X, y: Y, color: 5 } });
+  ok('A places first pixel', first.status === 200 && first.data.type === 'placed' && first.data.charged === 1, first.data);
+  ok('A points 19', first.data.points === 19);
+  ok('first rev is 1', first.data.chunkRev === 1, first.data.chunkRev);
+  const firstPixel = first.data.pixel;
+  ok(
+    'pixel DTO',
+    firstPixel.x === X && firstPixel.y === Y && firstPixel.color === 5 && firstPixel.shields === 0 && firstPixel.ownerId === idA && firstPixel.ownerName === `A_${suffix}`,
+    firstPixel
+  );
+
+  {
+    const meta = await call('GET', `/api/chunks/meta?x1=${X - 10}&y1=${Y - 10}&x2=${X + 10}&y2=${Y + 10}`);
+    ok('chunk meta lists 1 chunk', meta.status === 200 && meta.data.chunks.length === 1 && meta.data.truncated === false, meta.data);
+    ok('chunk meta coords & rev', meta.data.chunks[0][0] === cx && meta.data.chunks[0][1] === cy && meta.data.chunks[0][2] === 1, meta.data.chunks[0]);
+
+    const data = await call('GET', `/api/chunks/data?keys=${cx},${cy}`);
+    const key = `${cx},${cy}`;
+    const chunk = data.data.chunks[key];
+    ok('chunk data returns pixels', data.status === 200 && chunk && chunk.rev === 1 && chunk.pixels.length === 1, data.data);
+    const p = chunk.pixels[0];
+    ok('chunk pixel local coords & owner', p[0] === X - cx * CHUNK && p[1] === Y - cy * CHUNK && p[2] === 5 && p[3] === 0 && p[4] === idA && p[5] === `A_${suffix}`, p);
+
+    const emptyMeta = await call('GET', '/api/chunks/meta?x1=0&y1=0&x2=100&y2=100');
+    ok('empty area returns no chunks', emptyMeta.status === 200 && emptyMeta.data.chunks.length === 0, emptyMeta.data);
+    const badMeta = await call('GET', '/api/chunks/meta?x1=5&x2=1&y1=0&y2=10');
+    ok('reversed bbox rejected', badMeta.status === 400 && badMeta.data.error.code === 'INVALID_BBOX', badMeta.data);
+  }
+
+  // ---- same color noop / takeover ----
+  {
+    const noopB = await call('POST', '/api/paint', { token: tokenB, body: { x: X, y: Y, color: 5 } });
+    ok('B paints same color -> noop, free', noopB.status === 200 && noopB.data.type === 'noop' && noopB.data.charged === 0 && noopB.data.points === 20, noopB.data);
+    ok('noop keeps owner A', noopB.data.pixel.ownerId === idA);
+
+    const takeB = await call('POST', '/api/paint', { token: tokenB, body: { x: X, y: Y, color: 6 } });
+    ok(
+      'B takes over unprotected pixel',
+      takeB.status === 200 && takeB.data.type === 'painted' && takeB.data.tookOver === true && takeB.data.pixel.ownerId === idB && takeB.data.pixel.color === 6 && takeB.data.pixel.shields === 0,
+      takeB.data
+    );
+    ok('B points 19', takeB.data.points === 19);
+  }
+
+  // ---- protection ----
+  {
+    const notOwner = await call('POST', '/api/protect', { token: tokenA, body: { x: X, y: Y } });
+    ok('A cannot protect B pixel', notOwner.status === 403 && notOwner.data.error.code === 'NOT_OWNER', notOwner.data);
+
+    const emptyProtect = await call('POST', '/api/protect', { token: tokenA, body: { x: X + 5, y: Y + 5 } });
+    ok('cannot protect empty pixel', emptyProtect.status === 400 && emptyProtect.data.error.code === 'NOT_PAINTED', emptyProtect.data);
+
+    const s1 = await call('POST', '/api/protect', { token: tokenB, body: { x: X, y: Y } });
+    ok('B adds shield #1', s1.status === 200 && s1.data.type === 'protected' && s1.data.pixel.shields === 1 && s1.data.points === 18 && s1.data.charged === 1, s1.data);
+    const s2 = await call('POST', '/api/protect', { token: tokenB, body: { x: X, y: Y } });
+    ok('B stacks shield #2', s2.status === 200 && s2.data.pixel.shields === 2 && s2.data.points === 17, s2.data);
+
+    const a1 = await call('POST', '/api/paint', { token: tokenA, body: { x: X, y: Y, color: 8 } });
+    ok(
+      'A attack #1 blocked, shield 2 -> 1',
+      a1.status === 200 && a1.data.type === 'blocked' && a1.data.pixel.shields === 1 && a1.data.pixel.color === 6 && a1.data.pixel.ownerId === idB && a1.data.charged === 1 && a1.data.points === 18,
+      a1.data
+    );
+    const sameColor = await call('POST', '/api/paint', { token: tokenA, body: { x: X, y: Y, color: 6 } });
+    ok('same color attack is noop (no shield lost)', sameColor.status === 200 && sameColor.data.type === 'noop' && sameColor.data.pixel.shields === 1 && sameColor.data.points === 18, sameColor.data);
+
+    const a2 = await call('POST', '/api/paint', { token: tokenA, body: { x: X, y: Y, color: 8 } });
+    ok('A attack #2 blocked, shield 1 -> 0', a2.status === 200 && a2.data.type === 'blocked' && a2.data.pixel.shields === 0 && a2.data.points === 17, a2.data);
+
+    const a3 = await call('POST', '/api/paint', { token: tokenA, body: { x: X, y: Y, color: 8 } });
+    ok(
+      'A attack #3 takes over now-unshielded pixel',
+      a3.status === 200 && a3.data.type === 'painted' && a3.data.tookOver === true && a3.data.pixel.ownerId === idA && a3.data.pixel.color === 8 && a3.data.pixel.shields === 0 && a3.data.points === 16,
+      a3.data
+    );
+
+    const ownShield = await call('POST', '/api/protect', { token: tokenA, body: { x: X, y: Y } });
+    ok('A adds shield to own pixel', ownShield.status === 200 && ownShield.data.pixel.shields === 1 && ownShield.data.points === 15, ownShield.data);
+    const recolor = await call('POST', '/api/paint', { token: tokenA, body: { x: X, y: Y, color: 9 } });
+    ok(
+      'A recolors own shielded pixel, shield kept',
+      recolor.status === 200 && recolor.data.type === 'painted' && recolor.data.tookOver === false && recolor.data.pixel.ownerId === idA && recolor.data.pixel.color === 9 && recolor.data.pixel.shields === 1 && recolor.data.points === 14,
+      recolor.data
+    );
+
+    const ownSame = await call('POST', '/api/paint', { token: tokenA, body: { x: X, y: Y, color: 9 } });
+    ok('owner same-color is noop', ownSame.status === 200 && ownSame.data.type === 'noop' && ownSame.data.charged === 0 && ownSame.data.pixel.shields === 1 && ownSame.data.points === 14, ownSame.data);
+  }
+
+  // ---- points cannot go below zero ----
+  {
+    const regC = await call('POST', '/api/register', { body: { username: `C_${suffix}` } });
+    const tC = regC.data.token;
+    let last;
+    for (let i = 0; i < 20; i++) {
+      last = await call('POST', '/api/paint', { token: tC, body: { x: 1000 + i, y: 1000, color: i % 16 } });
+      assert.equal(last.status, 200);
+    }
+    ok('C spent all 20 points', last.data.points === 0, last.data.points);
+    const broke = await call('POST', '/api/paint', { token: tC, body: { x: 2000, y: 1000, color: 1 } });
+    ok('paint with 0 points -> 402 NO_POINTS', broke.status === 402 && broke.data.error.code === 'NO_POINTS', broke.data);
+    const brokeProtect = await call('POST', '/api/protect', { token: tC, body: { x: 1000, y: 1000 } });
+    ok('protect with 0 points -> 402 NO_POINTS', brokeProtect.status === 402 && brokeProtect.data.error.code === 'NO_POINTS', brokeProtect.data);
+  }
+
+  // ---- /api/me & logout ----
+  {
+    const me = await call('GET', '/api/me', { token: tokenA });
+    ok('/api/me returns stats', me.status === 200 && me.data.user.stats.pixels === 1 && me.data.user.stats.shields === 1, me.data);
+    ok('/api/me reports regen info', typeof me.data.user.regenIntervalMs === 'number' && typeof me.data.user.nextPointInMs === 'number', me.data.user);
+    ok('/api/me marks temp account', me.data.user.isTemp === true && typeof me.data.user.expiresAt === 'number');
+
+    const regE = await call('POST', '/api/register', { body: { username: `E_${suffix}` } });
+    const out = await call('POST', '/api/logout', { token: regE.data.token, body: {} });
+    ok('logout ok', out.status === 200 && out.data.ok === true);
+    const afterOut = await call('GET', '/api/me', { token: regE.data.token });
+    ok('token revoked after logout', afterOut.status === 401 && afterOut.data.error.code === 'UNAUTHORIZED', afterOut.data);
+  }
+
+  // ---- temp account expiry (write DB column directly to simulate time passing) ----
+  {
+    const regD = await call('POST', '/api/register', { body: { username: `D_${suffix}` } });
+    const tD = regD.data.token;
+    const idD = regD.data.user.id;
+    const before = await call('GET', '/api/me', { token: tD });
+    ok('D works before expiry', before.status === 200);
+
+    const db = new DatabaseSync(path.join(dataDir, 'pixelworld.db'));
+    db.prepare('UPDATE users SET expires_at = ? WHERE id = ?').run(Date.now() - 1000, idD);
+    db.close();
+
+    const meExpired = await call('GET', '/api/me', { token: tD });
+    ok('expired temp account -> 401 TEMP_EXPIRED on /api/me', meExpired.status === 401 && meExpired.data.error.code === 'TEMP_EXPIRED', meExpired.data);
+    const paintExpired = await call('POST', '/api/paint', { token: tD, body: { x: 3000, y: 3000, color: 2 } });
+    ok('expired temp account -> 401 TEMP_EXPIRED on /api/paint', paintExpired.status === 401 && paintExpired.data.error.code === 'TEMP_EXPIRED', paintExpired.data);
+    const protectExpired = await call('POST', '/api/protect', { token: tD, body: { x: 3000, y: 3000 } });
+    ok('expired temp account -> 401 TEMP_EXPIRED on /api/protect', protectExpired.status === 401 && protectExpired.data.error.code === 'TEMP_EXPIRED', protectExpired.data);
+  }
+
+  // ---- static files ----
+  {
+    const res = await fetch(base + '/');
+    const html = await res.text();
+    ok('serves index.html', res.status === 200 && /text\/html/.test(res.headers.get('content-type') || '') && html.includes('PIXEL WORLD') && html.includes('临时注册'), res.status);
+    ok('index.html has no password/login form', !html.includes('type="password"') && !html.includes('id="authModal"'));
+    const css = await fetch(base + '/style.css');
+    ok('serves style.css', css.status === 200 && /text\/css/.test(css.headers.get('content-type') || ''));
+    const js = await fetch(base + '/app.js');
+    const jsText = await js.text();
+    ok('serves app.js', js.status === 200 && /javascript/.test(js.headers.get('content-type') || ''));
+    ok('app.js calls only temp register endpoint', jsText.includes("'/api/register'") && !jsText.includes("'/api/login'") && !jsText.includes("'/api/guest'"));
+    const traversal = await fetch(base + '/..%2f..%2fserver%2findex.js');
+    ok('blocks path traversal', traversal.status === 403 || traversal.status === 404, traversal.status);
+    const notFound = await call('GET', '/api/does-not-exist');
+    ok('unknown API -> 404 JSON', notFound.status === 404 && notFound.data.error.code === 'NOT_FOUND', notFound.data);
+  }
+
+  console.log(`\nAll ${passed} smoke tests passed.`);
+} catch (err) {
+  console.error('\nSMOKE TEST FAILED:', err && err.stack ? err.stack : err);
+  if (serverErr) console.error('--- server stderr ---\n' + serverErr);
+  process.exitCode = 1;
+} finally {
+  child.kill();
+}

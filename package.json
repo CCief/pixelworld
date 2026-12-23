@@ -1,0 +1,15 @@
+{
+  "name": "pixelworld",
+  "version": "1.0.0",
+  "private": true,
+  "description": "PixelWorld - 一亿 × 一亿的多人公共像素画布（零依赖 Node.js 后端 + 可部署到 GitHub Pages 的静态前端）",
+  "main": "server/index.js",
+  "scripts": {
+    "start": "node --no-warnings server/index.js",
+    "dev": "node --no-warnings --watch server/index.js",
+    "test": "node --no-warnings tests/smoke.mjs"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  }
+}

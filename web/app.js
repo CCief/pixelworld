@@ -1,0 +1,1534 @@
+(() => {
+  'use strict';
+
+  // =========================================================================
+  // 基础工具
+  // =========================================================================
+
+  const $ = (id) => document.getElementById(id);
+  const clamp = (v, min, max) => Math.min(max, Math.max(min, v));
+
+  function formatInt(n) {
+    return Number(n).toLocaleString('en-US');
+  }
+
+  function formatZoom(z) {
+    if (z >= 1) {
+      const v = Math.round(z * 10) / 10;
+      return '×' + (Number.isInteger(v) ? String(v) : v.toFixed(1));
+    }
+    return '×' + z.toFixed(3).replace(/0+$/, '').replace(/\.$/, '');
+  }
+
+  /**
+   * 极简 DOM 构造器：attrs 里的 onxxx 绑定事件，其余作为 attribute；children 支持字符串与节点。
+   */
+  function h(tag, attrs, ...children) {
+    const el = document.createElement(tag);
+    if (attrs) {
+      for (const [k, v] of Object.entries(attrs)) {
+        if (v === null || v === undefined || v === false) continue;
+        if (k === 'class') el.className = v;
+        else if (k === 'text') el.textContent = v;
+        else if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2).toLowerCase(), v);
+        else el.setAttribute(k, v === true ? '' : String(v));
+      }
+    }
+    for (const child of children.flat()) {
+      if (child === null || child === undefined || child === false) continue;
+      el.append(child.nodeType ? child : document.createTextNode(String(child)));
+    }
+    return el;
+  }
+
+  function normalizeBase(v) {
+    return String(v || '').trim().replace(/\/+$/, '');
+  }
+
+  function resolveApiBase() {
+    try {
+      const saved = localStorage.getItem('pw_api_base');
+      if (saved !== null) return normalizeBase(saved);
+    } catch {
+      /* ignore */
+    }
+    // 本机直接从后端（http://localhost:8787）打开时始终走同源，
+    // 这样即使 config.js 里填的是公网隧道地址、隧道暂时没开，本机调试也照常可用。
+    const loc = window.location;
+    const host = loc.hostname;
+    if (
+      (loc.protocol === 'http:' || loc.protocol === 'https:') &&
+      (host === 'localhost' || host === '127.0.0.1' || host === '[::1]')
+    ) {
+      return '';
+    }
+    return normalizeBase(window.PIXELWORLD_API_BASE);
+  }
+
+  const API_BASE = resolveApiBase();
+
+  const DEFAULT_ZOOM = 8;
+  const MIN_ZOOM = 0.02;
+  const MAX_ZOOM = 64;
+  const POLL_MS = 4000;
+  const CHUNK_FETCH_LIMIT = 256;
+  const CHUNK_BATCH = 24;
+  const CACHE_LIMIT = 2500;
+
+  const FALLBACK_META = {
+    startPoints: 20,
+    tempTtlMs: 7 * 86400000,
+    regenIntervalMs: 15000,
+    pointCap: 100,
+    paintCost: 1,
+    shieldCost: 1,
+    worldSize: 100000000,
+  };
+
+  // 由 /api/meta 填充
+  let WORLD = 100000000;
+  let CHUNK = 64;
+  let CHUNKS_PER_AXIS = 1562500;
+  let COLORS = [];
+
+  const state = {
+    meta: null,
+    token: null,
+    me: null,
+    points: 0,
+    pointCap: 100,
+    regenIntervalMs: 15000,
+    nextPointInMs: null,
+    nextPointAt: 0,
+
+    selectedColor: 0,
+    tool: 'paint',
+
+    view: { cx: WORLD / 2, cy: WORLD / 2, zoom: DEFAULT_ZOOM },
+    cssW: 0,
+    cssH: 0,
+    dpr: 1,
+
+    pointer: null,
+    hover: { inside: false, x: null, y: null },
+    loadedOnce: false,
+    apiFailures: 0,
+  };
+
+  const canvas = $('canvas');
+  const ctx = canvas.getContext('2d');
+
+  // 区块缓存
+  const chunkCache = new Map(); // key -> { cx, cy, rev, pixels: Map<idx, pixel>, shielded: [], canvas }
+  let chunkMeta = new Map(); // key -> { cx, cy, rev }（当前视野内非空区块）
+  let refreshTimer = null;
+  let refreshInFlight = false;
+  let refreshAgain = false;
+  let lastWarnAt = 0;
+
+  let actionChain = Promise.resolve();
+  let mePromise = null;
+  let meRefreshTimer = null;
+  let lastZeroRefresh = 0;
+  let confirmResolver = null;
+  let drag = null;
+  let drawScheduled = false;
+
+  // =========================================================================
+  // API / Toast
+  // =========================================================================
+
+  async function api(path, { method = 'GET', body } = {}) {
+    const headers = {};
+    if (body !== undefined) headers['Content-Type'] = 'application/json';
+    if (state.token) headers.Authorization = 'Bearer ' + state.token;
+    let res;
+    try {
+      res = await fetch(API_BASE + path, {
+        method,
+        headers,
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      });
+    } catch {
+      const err = new Error('无法连接后端服务器，请检查网络或后端地址');
+      err.code = 'NETWORK';
+      throw err;
+    }
+    let data = null;
+    try {
+      data = await res.json();
+    } catch {
+      /* 非 JSON 响应 */
+    }
+    if (!res.ok) {
+      const err = new Error((data && data.error && data.error.message) || `请求失败（HTTP ${res.status}）`);
+      err.code = (data && data.error && data.error.code) || 'HTTP_' + res.status;
+      err.status = res.status;
+      throw err;
+    }
+    return data;
+  }
+
+  function toast(message, type = 'info', duration = 2400) {
+    const box = $('toasts');
+    if (!box) return;
+    while (box.children.length >= 4) box.firstElementChild.remove();
+    const t = document.createElement('div');
+    t.className = 'toast toast-' + type;
+    t.textContent = message;
+    box.append(t);
+    setTimeout(() => {
+      t.classList.add('out');
+      setTimeout(() => t.remove(), 220);
+    }, duration);
+  }
+
+  function toastError(err) {
+    if (err && err.code === 'NO_POINTS') {
+      toast('积分不足，稍等片刻会自动恢复', 'warn', 2800);
+      return;
+    }
+    toast((err && err.message) || '操作失败，请重试', err && err.code === 'NETWORK' ? 'error' : 'error', 3000);
+  }
+
+  function throttledWarn(msg) {
+    const now = Date.now();
+    if (now - lastWarnAt < 9000) return;
+    lastWarnAt = now;
+    toast(msg, 'warn', 2800);
+  }
+
+  // =========================================================================
+  // 后端连接状态横幅
+  // =========================================================================
+
+  function markApiOk() {
+    state.apiFailures = 0;
+    document.body.classList.remove('api-down');
+    const banner = $('banner');
+    if (banner) banner.classList.add('hidden');
+  }
+
+  function markApiFailure(err, initial = false) {
+    state.apiFailures += 1;
+    if (!initial && state.loadedOnce && state.apiFailures < 2) return;
+    const banner = $('banner');
+    const text = $('bannerText');
+    if (text) {
+      if (err && err.status && err.status !== 404) {
+        text.textContent = `无法连接后端服务（HTTP ${err.status}）。请确认后端已启动，或点击「配置后端」检查地址。`;
+      } else {
+        text.textContent = '无法连接后端服务。若前端部署在 GitHub Pages，请点击「配置后端」填写内网穿透提供的公网地址。';
+      }
+    }
+    if (banner) banner.classList.remove('hidden');
+    document.body.classList.add('api-down');
+  }
+
+  // =========================================================================
+  // 画布绘制
+  // =========================================================================
+
+  function requestDraw() {
+    if (drawScheduled) return;
+    drawScheduled = true;
+    requestAnimationFrame(() => {
+      drawScheduled = false;
+      draw();
+    });
+  }
+
+  function resizeCanvas() {
+    const rect = canvas.getBoundingClientRect();
+    const width = Math.max(1, rect.width);
+    const height = Math.max(1, rect.height);
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const bw = Math.max(1, Math.round(width * dpr));
+    const bh = Math.max(1, Math.round(height * dpr));
+    if (canvas.width !== bw || canvas.height !== bh) {
+      canvas.width = bw;
+      canvas.height = bh;
+    }
+    state.cssW = width;
+    state.cssH = height;
+    state.dpr = dpr;
+    requestDraw();
+  }
+
+  function draw() {
+    if (!state.meta) return;
+    const W = state.cssW;
+    const H = state.cssH;
+    if (!W || !H) return;
+
+    const dpr = state.dpr || 1;
+    const zoom = state.view.zoom;
+    const cx = state.view.cx;
+    const cy = state.view.cy;
+
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = '#0a0e18';
+    ctx.fillRect(0, 0, W, H);
+
+    const left = cx - W / (2 * zoom);
+    const top = cy - H / (2 * zoom);
+    const sxOf = (wx) => (wx - cx) * zoom + W / 2;
+    const syOf = (wy) => (wy - cy) * zoom + H / 2;
+    const size = CHUNK * zoom;
+
+    // 1) 绘制视野内的非空区块
+    ctx.imageSmoothingEnabled = zoom < 1;
+    const markSize = Math.max(2, Math.min(4, zoom * 0.26));
+    for (const m of chunkMeta.values()) {
+      const sx = sxOf(m.cx * CHUNK);
+      const sy = syOf(m.cy * CHUNK);
+      if (sx + size < 0 || sy + size < 0 || sx > W || sy > H) continue;
+      const ch = chunkCache.get(chunkKey(m.cx, m.cy));
+      if (!ch) continue;
+      ctx.drawImage(ch.canvas, sx, sy, size, size);
+
+      // 放大时给带护盾的像素画一个天蓝色小角标
+      if (zoom >= 8 && ch.shielded && ch.shielded.length) {
+        for (const sp of ch.shielded) {
+          const mx = sxOf(sp.x) + zoom - markSize - 1.5;
+          const my = syOf(sp.y) + 1.5;
+          ctx.fillStyle = 'rgba(3, 7, 15, 0.78)';
+          ctx.fillRect(mx - 1, my - 1, markSize + 2, markSize + 2);
+          ctx.fillStyle = '#7dd3fc';
+          ctx.fillRect(mx, my, markSize, markSize);
+        }
+      }
+    }
+
+    // 2) 放大到像素足够大时绘制网格
+    if (zoom >= 8) {
+      const startX = Math.max(0, Math.floor(left) - 1);
+      const endX = Math.min(WORLD, Math.ceil(left + W / zoom) + 1);
+      const startY = Math.max(0, Math.floor(top) - 1);
+      const endY = Math.min(WORLD, Math.ceil(top + H / zoom) + 1);
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.06)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      for (let x = startX; x <= endX; x++) {
+        const sx = Math.round(sxOf(x)) + 0.5;
+        if (sx >= -1 && sx <= W + 1) {
+          ctx.moveTo(sx, 0);
+          ctx.lineTo(sx, H);
+        }
+      }
+      for (let y = startY; y <= endY; y++) {
+        const sy = Math.round(syOf(y)) + 0.5;
+        if (sy >= -1 && sy <= H + 1) {
+          ctx.moveTo(0, sy);
+          ctx.lineTo(W, sy);
+        }
+      }
+      ctx.stroke();
+    }
+
+    // 3) 悬停高亮
+    if (state.hover.inside && state.hover.x !== null) {
+      const px = sxOf(state.hover.x);
+      const py = syOf(state.hover.y);
+      if (zoom >= 4) {
+        ctx.lineWidth = 2.5;
+        ctx.strokeStyle = 'rgba(3, 7, 15, 0.66)';
+        ctx.strokeRect(px, py, zoom, zoom);
+        ctx.lineWidth = 1.25;
+        ctx.strokeStyle = '#ffffff';
+        ctx.strokeRect(px, py, zoom, zoom);
+      } else {
+        const mx = px + zoom / 2;
+        const my = py + zoom / 2;
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = 'rgba(3, 7, 15, 0.7)';
+        ctx.beginPath();
+        ctx.moveTo(mx - 6, my);
+        ctx.lineTo(mx + 6, my);
+        ctx.moveTo(mx, my - 6);
+        ctx.lineTo(mx, my + 6);
+        ctx.stroke();
+        ctx.lineWidth = 1.2;
+        ctx.strokeStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.moveTo(mx - 6, my);
+        ctx.lineTo(mx + 6, my);
+        ctx.moveTo(mx, my - 6);
+        ctx.lineTo(mx, my + 6);
+        ctx.stroke();
+      }
+    }
+
+    // 4) 视野内还没有任何像素时的提示
+    if (state.loadedOnce && chunkMeta.size === 0 && !state.hover.inside) {
+      ctx.fillStyle = 'rgba(148, 163, 184, 0.62)';
+      ctx.font = '500 14px "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      const tip = state.me
+        ? '这片区域还是空的 —— 点击画布，落下第一颗像素'
+        : '这片区域还是空的 —— 临时注册后点击画布，落下第一颗像素';
+      ctx.fillText(tip, W / 2, H / 2 + 16);
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'alphabetic';
+    }
+  }
+
+  // =========================================================================
+  // 视图变换（平移 / 缩放 / 跳转）
+  // =========================================================================
+
+  function updateZoomLabel() {
+    const el = $('zoomLabel');
+    if (el) el.textContent = formatZoom(state.view.zoom);
+  }
+
+  function zoomAt(sx, sy, nextZoom) {
+    const z = state.view.zoom;
+    const nz = clamp(nextZoom, MIN_ZOOM, MAX_ZOOM);
+    if (nz === z) return;
+    const W = state.cssW;
+    const H = state.cssH;
+    const wx = state.view.cx + (sx - W / 2) / z;
+    const wy = state.view.cy + (sy - H / 2) / z;
+    state.view.zoom = nz;
+    state.view.cx = clamp(wx - (sx - W / 2) / nz, 0, WORLD);
+    state.view.cy = clamp(wy - (sy - H / 2) / nz, 0, WORLD);
+    updateZoomLabel();
+    updateHover();
+    requestDraw();
+    scheduleRefresh(140);
+  }
+
+  function resetView() {
+    state.view.cx = WORLD / 2;
+    state.view.cy = WORLD / 2;
+    state.view.zoom = DEFAULT_ZOOM;
+    updateZoomLabel();
+    updateHover();
+    requestDraw();
+    scheduleRefresh(0);
+  }
+
+  function screenToPixel(sx, sy) {
+    const zoom = state.view.zoom;
+    const wx = Math.floor(state.view.cx + (sx - state.cssW / 2) / zoom);
+    const wy = Math.floor(state.view.cy + (sy - state.cssH / 2) / zoom);
+    if (wx < 0 || wy < 0 || wx >= WORLD || wy >= WORLD) return null;
+    return { x: wx, y: wy };
+  }
+
+  function visibleWorldBBox() {
+    const zoom = state.view.zoom;
+    const W = state.cssW || 1;
+    const H = state.cssH || 1;
+    const x1 = clamp(Math.floor(state.view.cx - W / (2 * zoom) - CHUNK), 0, WORLD - 1);
+    const x2 = clamp(Math.floor(state.view.cx + W / (2 * zoom) + CHUNK), 0, WORLD - 1);
+    const y1 = clamp(Math.floor(state.view.cy - H / (2 * zoom) - CHUNK), 0, WORLD - 1);
+    const y2 = clamp(Math.floor(state.view.cy + H / (2 * zoom) + CHUNK), 0, WORLD - 1);
+    return { x1, y1, x2, y2 };
+  }
+
+  // =========================================================================
+  // 区块数据：缓存、拉取、同步
+  // =========================================================================
+
+  function chunkKey(cx, cy) {
+    return cx + ',' + cy;
+  }
+
+  function ensureChunk(cx, cy, rev) {
+    const key = chunkKey(cx, cy);
+    let ch = chunkCache.get(key);
+    if (!ch) {
+      const c = document.createElement('canvas');
+      c.width = CHUNK;
+      c.height = CHUNK;
+      ch = { cx, cy, rev, pixels: new Map(), shielded: [], canvas: c };
+      chunkCache.set(key, ch);
+    }
+    return ch;
+  }
+
+  function rebuildChunkCanvas(ch) {
+    const c = ch.canvas.getContext('2d');
+    c.clearRect(0, 0, CHUNK, CHUNK);
+    const shielded = [];
+    for (const px of ch.pixels.values()) {
+      const col = COLORS[px.color];
+      if (col) {
+        c.fillStyle = col.hex;
+        c.fillRect(px.x - ch.cx * CHUNK, px.y - ch.cy * CHUNK, 1, 1);
+      }
+      if (px.shields > 0) shielded.push(px);
+    }
+    ch.shielded = shielded;
+  }
+
+  function getPixelAt(x, y) {
+    const cx = Math.floor(x / CHUNK);
+    const cy = Math.floor(y / CHUNK);
+    const ch = chunkCache.get(chunkKey(cx, cy));
+    if (!ch) return null;
+    const lx = x - cx * CHUNK;
+    const ly = y - cy * CHUNK;
+    return ch.pixels.get(ly * CHUNK + lx) || null;
+  }
+
+  function applyPixelToCache(pixel, rev) {
+    if (!pixel || !Number.isFinite(rev)) return;
+    const cx = Math.floor(pixel.x / CHUNK);
+    const cy = Math.floor(pixel.y / CHUNK);
+    const key = chunkKey(cx, cy);
+    const ch = ensureChunk(cx, cy, rev);
+    const lx = pixel.x - cx * CHUNK;
+    const ly = pixel.y - cy * CHUNK;
+    ch.pixels.set(ly * CHUNK + lx, {
+      x: pixel.x,
+      y: pixel.y,
+      color: pixel.color,
+      shields: pixel.shields,
+      ownerId: pixel.ownerId,
+      ownerName: pixel.ownerName,
+    });
+    ch.rev = rev;
+    const prev = chunkMeta.get(key);
+    if (prev) prev.rev = rev;
+    else chunkMeta.set(key, { cx, cy, rev });
+    rebuildChunkCanvas(ch);
+    requestDraw();
+  }
+
+  function pruneChunkCache() {
+    if (chunkCache.size <= CACHE_LIMIT) return;
+    for (const key of chunkCache.keys()) {
+      if (!chunkMeta.has(key)) {
+        chunkCache.delete(key);
+        if (chunkCache.size <= CACHE_LIMIT - 400) break;
+      }
+    }
+  }
+
+  function distToView(m) {
+    const dx = (m.cx + 0.5) * CHUNK - state.view.cx;
+    const dy = (m.cy + 0.5) * CHUNK - state.view.cy;
+    return dx * dx + dy * dy;
+  }
+
+  function scheduleRefresh(delay = 120) {
+    clearTimeout(refreshTimer);
+    refreshTimer = setTimeout(() => {
+      refreshTimer = null;
+      refreshView();
+    }, delay);
+  }
+
+  async function fetchChunks(list) {
+    for (let i = 0; i < list.length; i += CHUNK_BATCH) {
+      const batch = list.slice(i, i + CHUNK_BATCH);
+      const keys = batch.map((m) => chunkKey(m.cx, m.cy)).join(';');
+      const res = await api('/api/chunks/data?keys=' + encodeURIComponent(keys));
+      const chunks = (res && res.chunks) || {};
+      for (const m of batch) {
+        const key = chunkKey(m.cx, m.cy);
+        const data = chunks[key];
+        if (!data) continue;
+        const ch = ensureChunk(m.cx, m.cy, data.rev);
+        ch.pixels.clear();
+        for (const arr of data.pixels) {
+          const lx = arr[0];
+          const ly = arr[1];
+          ch.pixels.set(ly * CHUNK + lx, {
+            x: m.cx * CHUNK + lx,
+            y: m.cy * CHUNK + ly,
+            color: arr[2],
+            shields: arr[3],
+            ownerId: arr[4],
+            ownerName: arr[5],
+          });
+        }
+        ch.rev = data.rev;
+        rebuildChunkCanvas(ch);
+        const entry = chunkMeta.get(key);
+        if (entry) entry.rev = data.rev;
+      }
+    }
+    requestDraw();
+  }
+
+  async function refreshView() {
+    if (!state.meta) return;
+    if (refreshInFlight) {
+      refreshAgain = true;
+      return;
+    }
+    refreshInFlight = true;
+    try {
+      const bbox = visibleWorldBBox();
+      const qs = new URLSearchParams({
+        x1: String(bbox.x1),
+        y1: String(bbox.y1),
+        x2: String(bbox.x2),
+        y2: String(bbox.y2),
+      });
+      const res = await api('/api/chunks/meta?' + qs.toString());
+      const nextMeta = new Map();
+      for (const item of res.chunks) {
+        nextMeta.set(item[0] + ',' + item[1], { cx: item[0], cy: item[1], rev: item[2] });
+      }
+      chunkMeta = nextMeta;
+
+      const stale = [];
+      for (const m of chunkMeta.values()) {
+        const cached = chunkCache.get(chunkKey(m.cx, m.cy));
+        if (!cached || cached.rev !== m.rev) stale.push(m);
+      }
+
+      if (res.truncated) {
+        throttledWarn('当前视野内像素块过多，只显示了部分内容，放大后可查看全部');
+      }
+      if (stale.length > CHUNK_FETCH_LIMIT) {
+        stale.sort((a, b) => distToView(a) - distToView(b));
+        stale.length = CHUNK_FETCH_LIMIT;
+        throttledWarn('视野内像素块较多，已优先加载画面中心附近，放大可查看更完整');
+      }
+      if (stale.length) await fetchChunks(stale);
+
+      state.loadedOnce = true;
+      markApiOk();
+      pruneChunkCache();
+      updateHover();
+      updateInspector();
+      requestDraw();
+    } catch (err) {
+      markApiFailure(err);
+    } finally {
+      refreshInFlight = false;
+      if (refreshAgain) {
+        refreshAgain = false;
+        setTimeout(() => refreshView(), 40);
+      }
+    }
+  }
+
+  // =========================================================================
+  // 账号 / 积分 UI
+  // =========================================================================
+
+  function readToken() {
+    try {
+      return localStorage.getItem('pw_token') || null;
+    } catch {
+      return null;
+    }
+  }
+
+  function clearAuth() {
+    state.token = null;
+    state.me = null;
+    state.points = 0;
+    state.nextPointInMs = null;
+    try {
+      localStorage.removeItem('pw_token');
+    } catch {
+      /* ignore */
+    }
+  }
+
+  function applyUser(user) {
+    state.me = user;
+    state.points = typeof user.points === 'number' ? user.points : 0;
+    state.pointCap = typeof user.pointCap === 'number' ? user.pointCap : 100;
+    state.regenIntervalMs = typeof user.regenIntervalMs === 'number' ? user.regenIntervalMs : 15000;
+    state.nextPointInMs = typeof user.nextPointInMs === 'number' ? user.nextPointInMs : null;
+    state.nextPointAt = performance.now();
+  }
+
+  function currentRemainingMs() {
+    if (!state.me) return null;
+    if (state.points >= state.pointCap) return null;
+    if (state.nextPointInMs === null) return null;
+    return Math.max(0, state.nextPointInMs - (performance.now() - state.nextPointAt));
+  }
+
+  function updatePointsUI() {
+    const pv = $('pointsValue');
+    if (pv) pv.textContent = String(state.points);
+    const rt = $('regenText');
+    if (!rt || !state.me) return;
+    if (state.points >= state.pointCap) {
+      rt.textContent = '已满';
+      return;
+    }
+    const rem = currentRemainingMs();
+    if (rem === null) {
+      rt.textContent = '+1 / ' + Math.round(state.regenIntervalMs / 1000) + 's';
+      return;
+    }
+    if (rem <= 0) {
+      rt.textContent = '即将 +1';
+      return;
+    }
+    rt.textContent = '+1 · ' + Math.ceil(rem / 1000) + 's';
+  }
+
+  function tickPoints() {
+    if (!state.me) return;
+    updatePointsUI();
+    const rem = currentRemainingMs();
+    if (rem !== null && rem <= 0) {
+      const now = performance.now();
+      if (now - lastZeroRefresh > 1500) {
+        lastZeroRefresh = now;
+        refreshMe();
+      }
+    }
+  }
+
+  function refreshMe() {
+    if (!state.token) return Promise.resolve(null);
+    if (mePromise) return mePromise;
+    const tokenUsed = state.token;
+    mePromise = api('/api/me')
+      .then((res) => {
+        if (state.token !== tokenUsed) return null;
+        const prev = state.me;
+        applyUser(res.user);
+        if (!prev || prev.id !== res.user.id || prev.username !== res.user.username) {
+          renderAuthArea();
+        } else {
+          updatePointsUI();
+        }
+        const help = $('helpModal');
+        if (help && !help.classList.contains('hidden')) updateHelpStats();
+        return res.user;
+      })
+      .catch((err) => {
+        if (state.token !== tokenUsed) return null;
+        if (err && err.status === 401) handleSessionLost(err);
+        return null;
+      })
+      .finally(() => {
+        mePromise = null;
+      });
+    return mePromise;
+  }
+
+  function handleSessionLost(err) {
+    if (!state.token) return;
+    const msg = (err && err.message) || '临时账号已过期，请重新注册';
+    clearAuth();
+    renderAuthArea();
+    updateInspector();
+    requestDraw();
+    toast(msg, 'warn', 3200);
+  }
+
+  function tempTtlDays() {
+    const ttl = state.meta && typeof state.meta.tempTtlMs === 'number' ? state.meta.tempTtlMs : FALLBACK_META.tempTtlMs;
+    return Math.max(1, Math.round(ttl / 86400000));
+  }
+
+  function renderAuthArea() {
+    const area = $('authArea');
+    if (!area) return;
+    area.replaceChildren();
+    if (state.me) {
+      const pill = h(
+        'div',
+        { class: 'points-pill', title: '积分会随时间自动恢复，可用来绘制像素与叠加护盾' },
+        h('span', { class: 'coin', 'aria-hidden': 'true' }),
+        h('div', { class: 'points-main' }, h('span', { class: 'points-label' }, '积分'), h('strong', { id: 'pointsValue' }, String(state.points))),
+        h('span', { class: 'regen', id: 'regenText' }, '')
+      );
+      const expiresText = state.me.expiresAt ? new Date(state.me.expiresAt).toLocaleString('zh-CN') : '';
+      const chip = h(
+        'div',
+        { class: 'user-chip', title: expiresText ? '临时账号 · 有效期至 ' + expiresText : '临时账号' },
+        h('span', { class: 'avatar', 'aria-hidden': 'true' }, (state.me.username || '?').slice(0, 1)),
+        h('span', { class: 'username' }, state.me.username),
+        h('span', { class: 'tag' }, '临时')
+      );
+      area.append(
+        pill,
+        h('button', { class: 'btn btn-ghost help-btn', type: 'button', onclick: openHelp }, '玩法'),
+        chip,
+        h('button', { class: 'btn btn-ghost', type: 'button', onclick: logout }, '退出')
+      );
+      updatePointsUI();
+    } else {
+      area.append(
+        h('button', { class: 'btn btn-ghost help-btn', type: 'button', onclick: openHelp }, '玩法'),
+        h('button', { class: 'btn btn-primary', type: 'button', id: 'headerRegisterBtn', onclick: openRegister }, '临时注册')
+      );
+    }
+  }
+
+  function acceptAuth(res, message) {
+    state.token = res.token;
+    try {
+      localStorage.setItem('pw_token', res.token);
+    } catch {
+      /* ignore */
+    }
+    applyUser(res.user);
+    closeModal($('registerModal'));
+    renderAuthArea();
+    updateInspector();
+    requestDraw();
+    toast(message, 'success', 3000);
+  }
+
+  async function onRegisterSubmit(e) {
+    e.preventDefault();
+    const rawName = $('regUsername').value.trim();
+    const errBox = $('registerError');
+    const fail = (msg) => {
+      errBox.textContent = msg;
+      errBox.classList.remove('hidden');
+    };
+    errBox.classList.add('hidden');
+    if (rawName && !/^[A-Za-z0-9_\-\u4e00-\u9fa5]{2,16}$/.test(rawName)) {
+      return fail('昵称需为 2~16 位中文、字母、数字、下划线或短横线；留空则自动随机生成');
+    }
+    const btn = $('registerSubmit');
+    if (btn.disabled) return;
+    btn.disabled = true;
+    btn.textContent = '正在创建…';
+    try {
+      const res = await api('/api/register', { method: 'POST', body: { username: rawName } });
+      $('regUsername').value = '';
+      const startPoints = state.meta ? state.meta.startPoints : 20;
+      acceptAuth(res, `临时账号「${res.user.username}」已就绪，赠送 ${startPoints} 积分！`);
+    } catch (err) {
+      fail(err.message || '创建失败，请重试');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '开始绘制';
+    }
+  }
+
+  async function logout() {
+    const ok = await confirmAction({
+      title: '退出这个临时账号？',
+      message:
+        '临时账号没有密码，登录凭据只保存在当前浏览器。\n退出后这个浏览器将无法再回到该账号，剩余积分也会一起失去（已画的像素仍留在画布上）。',
+      okText: '仍要退出',
+      cancelText: '取消',
+    });
+    if (!ok) return;
+    try {
+      await api('/api/logout', { method: 'POST', body: {} });
+    } catch {
+      /* 即使请求失败也清除本地登录态 */
+    }
+    clearAuth();
+    renderAuthArea();
+    updateInspector();
+    requestDraw();
+    toast('已退出，可随时重新临时注册', 'info', 2000);
+  }
+
+  // =========================================================================
+  // 模态框
+  // =========================================================================
+
+  function openModal(el) {
+    if (!el) return;
+    el.classList.remove('hidden');
+    const target =
+      el.querySelector('input:not([type="hidden"])') || el.querySelector('.btn-primary') || el.querySelector('button');
+    if (target) {
+      setTimeout(() => {
+        try {
+          target.focus({ preventScroll: true });
+        } catch {
+          target.focus();
+        }
+      }, 30);
+    }
+  }
+
+  function closeModal(el) {
+    if (el) el.classList.add('hidden');
+  }
+
+  function openRegister() {
+    const errBox = $('registerError');
+    if (errBox) errBox.classList.add('hidden');
+    updateRegisterHint();
+    openModal($('registerModal'));
+  }
+
+  function updateRegisterHint() {
+    const el = $('regTtlText');
+    if (el) el.textContent = tempTtlDays() + ' 天';
+  }
+
+  function confirmAction({ title, message, okText = '继续', cancelText = '取消' }) {
+    return new Promise((resolve) => {
+      if (confirmResolver) {
+        const prev = confirmResolver;
+        confirmResolver = null;
+        closeModal($('confirmModal'));
+        prev(false);
+      }
+      $('confirmTitle').textContent = title;
+      $('confirmMessage').textContent = message;
+      $('confirmOk').textContent = okText;
+      $('confirmCancel').textContent = cancelText;
+      confirmResolver = (val) => {
+        confirmResolver = null;
+        closeModal($('confirmModal'));
+        resolve(val);
+      };
+      openModal($('confirmModal'));
+      setTimeout(() => {
+        try {
+          $('confirmCancel').focus({ preventScroll: true });
+        } catch {
+          /* ignore */
+        }
+      }, 30);
+    });
+  }
+
+  function resolveConfirm(val) {
+    if (!confirmResolver) return;
+    const r = confirmResolver;
+    confirmResolver = null;
+    closeModal($('confirmModal'));
+    r(val);
+  }
+
+  function renderRules() {
+    const list = $('rulesList');
+    if (!list) return;
+    const m = state.meta || FALLBACK_META;
+    const regenSec = Math.round(m.regenIntervalMs / 1000);
+    const tempDays = Math.max(1, Math.round(m.tempTtlMs / 86400000));
+    const items = [
+      `点右上角「临时注册」立即创建临时账号（昵称可选，留空随机），送 <b>${m.startPoints} 积分</b>；所有账号都是临时账号，<b>${tempDays} 天</b>后自动过期，不需要密码和邮箱。`,
+      `积分自动恢复：每 <b>${regenSec} 秒 +1</b>，最多储存 <b>${m.pointCap}</b> 积分。离线时间也会累积，直到上限。`,
+      `绘制 / 改色：点击任意像素消耗 <b>${m.paintCost} 积分</b>；如果目标颜色和当前一样，不扣分。`,
+      `占领：覆盖别人<b>没有护盾</b>的像素后，这个像素就归你了。`,
+      `护盾：给自己已有的像素加护盾，<b>${m.shieldCost} 积分 = 1 层</b>，可以无限叠加；给自己的像素改色时，护盾会保留。`,
+      `护盾阻挡：别人修改带护盾的像素时，会消耗对方 ${m.paintCost} 积分和该像素 <b>1 层护盾</b>，颜色不会改变；护盾耗尽后才能被覆盖。被覆盖后原护盾清零。`,
+      `画布大小：<b>${formatInt(m.worldSize)} × ${formatInt(m.worldSize)}</b>，坐标 0 ~ ${formatInt(m.worldSize - 1)}，共 16 种颜色。`,
+    ];
+    list.innerHTML = items.map((t) => '<li>' + t + '</li>').join('');
+  }
+
+  function updateHelpStats() {
+    const line = $('myStats');
+    if (!line) return;
+    if (!state.me) {
+      line.textContent = '还没有临时账号。点右上角「临时注册」即可开始，无需密码或邮箱。';
+      return;
+    }
+    const s = state.me.stats || { pixels: 0, shields: 0 };
+    let extra = '';
+    if (state.me.expiresAt) {
+      extra = ' · 临时账号有效期至 ' + new Date(state.me.expiresAt).toLocaleString('zh-CN');
+    }
+    line.textContent = `我的数据：${s.pixels} 个像素 · ${s.shields} 层护盾${extra}`;
+  }
+
+  function openHelp() {
+    updateHelpStats();
+    const status = $('apiStatusText');
+    if (status) status.textContent = '当前生效的后端地址：' + (API_BASE || '同源（留空）');
+    let saved = '';
+    try {
+      saved = localStorage.getItem('pw_api_base') || '';
+    } catch {
+      saved = '';
+    }
+    $('apiBaseInput').value = saved;
+    openModal($('helpModal'));
+    refreshMe().then(updateHelpStats);
+  }
+
+  function onApiSubmit(e) {
+    e.preventDefault();
+    const v = $('apiBaseInput').value.trim().replace(/\/+$/, '');
+    if (v && !/^https?:\/\//i.test(v)) {
+      toast('后端地址需以 http:// 或 https:// 开头', 'warn');
+      return;
+    }
+    try {
+      if (v) localStorage.setItem('pw_api_base', v);
+      else localStorage.removeItem('pw_api_base');
+    } catch {
+      toast('浏览器禁止保存本地设置', 'error');
+      return;
+    }
+    toast('后端地址已保存，正在重新连接…', 'info', 1200);
+    setTimeout(() => location.reload(), 350);
+  }
+
+  // =========================================================================
+  // 调色盘 / 工具 / 信息面板
+  // =========================================================================
+
+  function updateCostLabels() {
+    if (!state.meta) return;
+    const pl = $('paintCostLabel');
+    const sl = $('shieldCostLabel');
+    if (pl) pl.textContent = state.meta.paintCost + ' 积分';
+    if (sl) sl.textContent = state.meta.shieldCost + ' 积分';
+  }
+
+  function buildPalette() {
+    const paletteEl = $('palette');
+    if (!paletteEl) return;
+    paletteEl.replaceChildren();
+    COLORS.forEach((c, i) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'swatch' + (i === state.selectedColor ? ' selected' : '');
+      b.style.background = c.hex;
+      b.title = `${c.name} ${c.hex}`;
+      b.setAttribute('aria-label', `颜色：${c.name} ${c.hex}`);
+      b.addEventListener('click', () => {
+        state.selectedColor = i;
+        syncPalette();
+      });
+      paletteEl.appendChild(b);
+    });
+    syncPalette();
+  }
+
+  function syncPalette() {
+    const paletteEl = $('palette');
+    if (paletteEl) {
+      Array.from(paletteEl.children).forEach((b, i) => {
+        b.classList.toggle('selected', i === state.selectedColor);
+      });
+    }
+    const c = COLORS[state.selectedColor] || COLORS[0];
+    if (c) {
+      const preview = $('colorPreview');
+      if (preview) preview.style.background = c.hex;
+      const name = $('colorName');
+      if (name) name.textContent = c.name;
+      const hex = $('colorHex');
+      if (hex) hex.textContent = c.hex;
+    }
+    updateInspector();
+  }
+
+  function setTool(tool) {
+    state.tool = tool === 'protect' ? 'protect' : 'paint';
+    document.querySelectorAll('.tool-btn').forEach((b) => {
+      const on = b.dataset.tool === state.tool;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-selected', String(on));
+    });
+    canvas.dataset.tool = state.tool;
+    updateInspector();
+    requestDraw();
+  }
+
+  function toolHintText() {
+    const cost = state.meta
+      ? { paint: state.meta.paintCost, shield: state.meta.shieldCost }
+      : { paint: 1, shield: 1 };
+    const hv = state.hover;
+    const onPixel = hv.inside && hv.x !== null;
+    const p = onPixel ? getPixelAt(hv.x, hv.y) : null;
+
+    if (state.tool === 'protect') {
+      if (!state.me) return '护盾工具：临时注册后，点击自己的像素加护盾（1 积分 / 层）';
+      if (!p) return onPixel ? '这里还没有像素，先用「绘制」工具涂一格' : '点击自己的像素加 1 层护盾（' + cost.shield + ' 积分 / 层）';
+      if (p.ownerId !== state.me.id) return '只能给自己的像素加护盾';
+      return `点击加 1 层护盾（当前 ${p.shields} 层，消耗 ${cost.shield} 积分）`;
+    }
+
+    if (!state.me) return '绘制工具：临时注册后，点击画布落下像素（1 积分 / 格）';
+    if (!onPixel) return `点击画布绘制当前颜色（${cost.paint} 积分 / 格）· 拖动平移 · 滚轮缩放`;
+    if (!p) return `空地 · 点击用当前颜色绘制（${cost.paint} 积分）`;
+    if (p.ownerId === state.me.id) {
+      if (p.color === state.selectedColor) return '这是你自己的像素，已经是所选颜色（点击不扣分）';
+      return p.shields > 0
+        ? `自己的像素 · 改色消耗 ${cost.paint} 积分，护盾保留`
+        : `自己的像素 · 改色消耗 ${cost.paint} 积分`;
+    }
+    if (p.shields > 0) return `护盾阻挡：点击将消耗 ${cost.paint} 积分并击破 1 层（颜色不变）`;
+    if (p.color === state.selectedColor) return '已经是你想要的颜色了（点击不扣分）';
+    return `无护盾 · 点击将覆盖并占领该像素（${cost.paint} 积分）`;
+  }
+
+  function updateToolHint() {
+    const el = $('inspectorHint');
+    if (el) el.textContent = toolHintText();
+  }
+
+  function updateInspector() {
+    updateToolHint();
+    const emptyEl = $('inspectorEmpty');
+    const bodyEl = $('inspectorBody');
+    if (!emptyEl || !bodyEl) return;
+
+    const hv = state.hover;
+    if (!hv.inside || hv.x === null || !state.meta) {
+      emptyEl.textContent = '把鼠标移到画布上查看像素';
+      emptyEl.classList.remove('hidden');
+      bodyEl.classList.add('hidden');
+      return;
+    }
+
+    emptyEl.classList.add('hidden');
+    bodyEl.classList.remove('hidden');
+
+    const p = getPixelAt(hv.x, hv.y);
+    const swatch = $('inspSwatch');
+    const ownerEl = $('inspOwner');
+    const shieldsEl = $('inspShields');
+    const coordsEl = $('inspCoords');
+    const colorEl = $('inspColorText');
+
+    coordsEl.textContent = `(${formatInt(hv.x)}, ${formatInt(hv.y)})`;
+
+    if (!p) {
+      swatch.classList.add('empty');
+      swatch.style.background = '';
+      ownerEl.textContent = '空地';
+      ownerEl.classList.add('muted-owner');
+      shieldsEl.classList.add('hidden');
+      shieldsEl.textContent = '';
+      colorEl.textContent = '尚未涂色';
+    } else {
+      swatch.classList.remove('empty');
+      swatch.style.background = COLORS[p.color] ? COLORS[p.color].hex : '#000000';
+      ownerEl.classList.remove('muted-owner');
+      ownerEl.textContent = '@' + p.ownerName + (state.me && p.ownerId === state.me.id ? '（你）' : '');
+      if (p.shields > 0) {
+        shieldsEl.textContent = `护盾 ×${p.shields}`;
+        shieldsEl.classList.remove('hidden');
+      } else {
+        shieldsEl.classList.add('hidden');
+        shieldsEl.textContent = '';
+      }
+      const col = COLORS[p.color];
+      colorEl.textContent = col ? `${col.name} ${col.hex}` : `颜色 ${p.color}`;
+    }
+  }
+
+  // =========================================================================
+  // 落笔 / 加护盾
+  // =========================================================================
+
+  function applyPointsFromResponse(res) {
+    if (!res || typeof res.points !== 'number') return;
+    state.points = res.points;
+    if (typeof res.pointCap === 'number') state.pointCap = res.pointCap;
+    if (typeof res.regenIntervalMs === 'number') state.regenIntervalMs = res.regenIntervalMs;
+    state.nextPointInMs = typeof res.nextPointInMs === 'number' ? res.nextPointInMs : null;
+    state.nextPointAt = performance.now();
+    if (state.me) {
+      state.me.points = state.points;
+      state.me.pointCap = state.pointCap;
+      state.me.regenIntervalMs = state.regenIntervalMs;
+      state.me.nextPointInMs = state.nextPointInMs;
+    }
+    updatePointsUI();
+  }
+
+  function scheduleMeRefresh() {
+    clearTimeout(meRefreshTimer);
+    meRefreshTimer = setTimeout(() => {
+      if (state.token) refreshMe();
+    }, 800);
+  }
+
+  function applyMutation(res) {
+    applyPixelToCache(res.pixel, res.chunkRev);
+    applyPointsFromResponse(res);
+    updateInspector();
+    scheduleMeRefresh();
+  }
+
+  function enqueueAction(task) {
+    actionChain = actionChain.then(async () => {
+      if (!state.me) {
+        openRegister();
+        toast('请先点右上角「临时注册」', 'info');
+        return;
+      }
+      try {
+        await task();
+      } catch (err) {
+        if (err && err.status === 401) {
+          handleSessionLost(err);
+          return;
+        }
+        toastError(err);
+      }
+    });
+    return actionChain;
+  }
+
+  function handleCanvasClick(x, y) {
+    if (!state.meta) return;
+    if (state.tool === 'protect') doProtect(x, y);
+    else doPaint(x, y);
+  }
+
+  async function doPaint(x, y) {
+    if (!state.me) {
+      openRegister();
+      toast('先临时注册一下，就能落下像素了', 'info');
+      return;
+    }
+    const local = getPixelAt(x, y);
+    if (local && local.ownerId !== state.me.id && local.shields > 0) {
+      const cost = state.meta ? state.meta.paintCost : 1;
+      const ok = await confirmAction({
+        title: '这个像素有护盾',
+        message: `它属于 ${local.ownerName}，目前有 ${local.shields} 层护盾。\n\n继续会消耗你 ${cost} 积分并击破 1 层护盾，但像素颜色不会改变；护盾耗尽后才能覆盖。`,
+        okText: `消耗 ${cost} 积分冲击`,
+        cancelText: '算了',
+      });
+      if (!ok) return;
+    }
+    enqueueAction(async () => {
+      const res = await api('/api/paint', { method: 'POST', body: { x, y, color: state.selectedColor } });
+      applyMutation(res);
+      if (res.type === 'placed') {
+        toast(`已绘制（-${res.charged} 积分）`, 'success', 1600);
+      } else if (res.type === 'painted') {
+        toast((res.tookOver ? '已覆盖并占领该像素' : '已改色') + `（-${res.charged} 积分）`, 'success', 1600);
+      } else if (res.type === 'blocked') {
+        toast(`护盾挡下了这次修改，剩余 ${res.pixel.shields} 层（-${res.charged} 积分）`, 'warn', 2600);
+      } else if (res.type === 'noop') {
+        toast('这个像素已经是该颜色了（未扣积分）', 'info', 1600);
+      }
+      scheduleRefresh(50);
+    });
+  }
+
+  function doProtect(x, y) {
+    if (!state.me) {
+      openRegister();
+      toast('先临时注册一下，才能加护盾', 'info');
+      return;
+    }
+    const local = getPixelAt(x, y);
+    if (!local) {
+      toast('这里还没有像素，先用「绘制」工具涂一格吧', 'info');
+      return;
+    }
+    if (local.ownerId !== state.me.id) {
+      toast('只能给自己的像素加护盾', 'warn');
+      return;
+    }
+    enqueueAction(async () => {
+      const res = await api('/api/protect', { method: 'POST', body: { x, y } });
+      applyMutation(res);
+      toast(`护盾 +1，当前 ${res.pixel.shields} 层（-${res.charged} 积分）`, 'success', 1800);
+      scheduleRefresh(50);
+    });
+  }
+
+  // =========================================================================
+  // 指针交互：拖动平移 / 点击落笔 / 滚轮缩放
+  // =========================================================================
+
+  function pointerPos(e) {
+    const rect = canvas.getBoundingClientRect();
+    return { x: e.clientX - rect.left, y: e.clientY - rect.top };
+  }
+
+  function isInsideCanvas(p) {
+    return p.x >= 0 && p.y >= 0 && p.x <= state.cssW && p.y <= state.cssH;
+  }
+
+  function updateHover() {
+    if (!state.meta) {
+      state.hover = { inside: false, x: null, y: null };
+      updateInspector();
+      return;
+    }
+    const p = state.pointer;
+    if (!p) {
+      if (state.hover.inside) {
+        state.hover = { inside: false, x: null, y: null };
+        updateInspector();
+      }
+      return;
+    }
+    const wp = screenToPixel(p.x, p.y);
+    if (!wp) {
+      if (state.hover.inside) {
+        state.hover = { inside: false, x: null, y: null };
+        updateInspector();
+      }
+      return;
+    }
+    if (state.hover.inside && state.hover.x === wp.x && state.hover.y === wp.y) return;
+    state.hover = { inside: true, x: wp.x, y: wp.y };
+    updateInspector();
+  }
+
+  function onPointerDown(e) {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    if (drag) return;
+    drag = {
+      id: e.pointerId,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      startCx: state.view.cx,
+      startCy: state.view.cy,
+      moved: 0,
+      panning: false,
+    };
+    try {
+      canvas.setPointerCapture(e.pointerId);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  function onPointerMove(e) {
+    const p = pointerPos(e);
+    const inside = isInsideCanvas(p);
+    state.pointer = inside ? p : null;
+
+    if (drag && e.pointerId === drag.id) {
+      const dx = e.clientX - drag.startClientX;
+      const dy = e.clientY - drag.startClientY;
+      const dist = Math.hypot(dx, dy);
+      if (dist > drag.moved) drag.moved = dist;
+      if (drag.moved > 5) {
+        if (!drag.panning) {
+          drag.panning = true;
+          canvas.classList.add('dragging');
+          state.pointer = null;
+        }
+        const zoom = state.view.zoom;
+        state.view.cx = clamp(drag.startCx - dx / zoom, 0, WORLD);
+        state.view.cy = clamp(drag.startCy - dy / zoom, 0, WORLD);
+        updateHover();
+        requestDraw();
+        scheduleRefresh(160);
+        return;
+      }
+    }
+    updateHover();
+    requestDraw();
+  }
+
+  function onPointerUp(e) {
+    if (!drag || e.pointerId !== drag.id) return;
+    const d = drag;
+    drag = null;
+    canvas.classList.remove('dragging');
+    try {
+      canvas.releasePointerCapture(e.pointerId);
+    } catch {
+      /* ignore */
+    }
+    const p = pointerPos(e);
+    const inside = isInsideCanvas(p);
+    state.pointer = inside ? p : null;
+    if (!d.panning && e.type === 'pointerup' && inside) {
+      const wp = screenToPixel(p.x, p.y);
+      if (wp) handleCanvasClick(wp.x, wp.y);
+    }
+    if (d.panning) scheduleRefresh(0);
+    updateHover();
+    requestDraw();
+  }
+
+  function onWheel(e) {
+    if (!state.meta) return;
+    e.preventDefault();
+    const rect = canvas.getBoundingClientRect();
+    const sx = e.clientX - rect.left;
+    const sy = e.clientY - rect.top;
+    let dy = e.deltaY;
+    if (e.deltaMode === 1) dy *= 16;
+    else if (e.deltaMode === 2) dy *= 400;
+    const factor = clamp(Math.exp(-dy * 0.0012), 0.5, 2);
+    zoomAt(sx, sy, state.view.zoom * factor);
+  }
+
+  // =========================================================================
+  // 初始化
+  // =========================================================================
+
+  function applyMeta(meta) {
+    state.meta = meta;
+    WORLD = meta.worldSize;
+    CHUNK = meta.chunkSize;
+    CHUNKS_PER_AXIS = meta.chunksPerAxis;
+    COLORS = meta.colors;
+    state.selectedColor = 0;
+    state.view.cx = WORLD / 2;
+    state.view.cy = WORLD / 2;
+    state.view.zoom = DEFAULT_ZOOM;
+    state.loadedOnce = false;
+  }
+
+  function parseCoordInput(raw) {
+    const s = String(raw || '').replace(/[,\s_，]/g, '');
+    if (!/^\d{1,9}$/.test(s)) return null;
+    const n = Number(s);
+    if (!Number.isSafeInteger(n) || n < 0 || n >= WORLD) return null;
+    return n;
+  }
+
+  function onJumpSubmit(e) {
+    e.preventDefault();
+    if (!state.meta) return;
+    const x = parseCoordInput($('jumpX').value);
+    const y = parseCoordInput($('jumpY').value);
+    if (x === null || y === null) {
+      toast(`请输入 0 ~ ${formatInt(WORLD - 1)} 之间的整数坐标`, 'warn', 2600);
+      return;
+    }
+    state.view.cx = x + 0.5;
+    state.view.cy = y + 0.5;
+    state.view.zoom = clamp(Math.max(state.view.zoom, 8), MIN_ZOOM, MAX_ZOOM);
+    updateZoomLabel();
+    updateHover();
+    requestDraw();
+    scheduleRefresh(0);
+    toast(`已跳转到 (${formatInt(x)}, ${formatInt(y)})`, 'info', 1600);
+  }
+
+  function bindEvents() {
+    // 模态框关闭
+    document.querySelectorAll('[data-close-modal]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const modal = btn.closest('.modal-backdrop');
+        if (!modal) return;
+        if (modal.id === 'confirmModal') resolveConfirm(false);
+        else closeModal(modal);
+      });
+    });
+    document.querySelectorAll('.modal-backdrop').forEach((backdrop) => {
+      backdrop.addEventListener('mousedown', (e) => {
+        if (e.target !== backdrop) return;
+        if (backdrop.id === 'confirmModal') resolveConfirm(false);
+        else closeModal(backdrop);
+      });
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape') return;
+      const open = Array.from(document.querySelectorAll('.modal-backdrop:not(.hidden)')).pop();
+      if (!open) return;
+      if (open.id === 'confirmModal') resolveConfirm(false);
+      else closeModal(open);
+    });
+
+    // 临时注册
+    $('registerForm').addEventListener('submit', onRegisterSubmit);
+
+    // 确认框
+    $('confirmOk').addEventListener('click', () => resolveConfirm(true));
+    $('confirmCancel').addEventListener('click', () => resolveConfirm(false));
+
+    // 坐标跳转
+    $('jumpForm').addEventListener('submit', onJumpSubmit);
+
+    // 工具
+    document.querySelectorAll('.tool-btn').forEach((btn) => {
+      btn.addEventListener('click', () => setTool(btn.dataset.tool));
+    });
+
+    // 视图按钮
+    $('zoomIn').addEventListener('click', () => zoomAt(state.cssW / 2, state.cssH / 2, state.view.zoom * 1.5));
+    $('zoomOut').addEventListener('click', () => zoomAt(state.cssW / 2, state.cssH / 2, state.view.zoom / 1.5));
+    $('resetView').addEventListener('click', resetView);
+    $('openHelp').addEventListener('click', openHelp);
+
+    // 后端设置
+    $('apiForm').addEventListener('submit', onApiSubmit);
+
+    // 横幅
+    $('bannerRetry').addEventListener('click', () => location.reload());
+    $('bannerConfig').addEventListener('click', () => {
+      openHelp();
+      setTimeout(() => {
+        const input = $('apiBaseInput');
+        if (input) input.focus();
+      }, 60);
+    });
+
+    // 画布交互
+    canvas.addEventListener('pointerdown', onPointerDown);
+    canvas.addEventListener('pointermove', onPointerMove);
+    canvas.addEventListener('pointerup', onPointerUp);
+    canvas.addEventListener('pointercancel', onPointerUp);
+    canvas.addEventListener('pointerleave', () => {
+      if (drag) return;
+      state.pointer = null;
+      updateHover();
+      requestDraw();
+    });
+    canvas.addEventListener('wheel', onWheel, { passive: false });
+    canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+
+    // 尺寸变化
+    window.addEventListener('resize', () => {
+      resizeCanvas();
+      scheduleRefresh(120);
+    });
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(() => {
+        resizeCanvas();
+        scheduleRefresh(120);
+      });
+      ro.observe(canvas);
+    }
+  }
+
+  async function init() {
+    state.token = readToken();
+    setTool('paint');
+    renderRules();
+    updateRegisterHint();
+    bindEvents();
+    renderAuthArea();
+    resizeCanvas();
+
+    try {
+      const meta = await api('/api/meta');
+      applyMeta(meta);
+      markApiOk();
+      if (state.token) await refreshMe();
+      renderAuthArea();
+      renderRules();
+      updateRegisterHint();
+      updateCostLabels();
+      updateZoomLabel();
+      buildPalette();
+      resizeCanvas();
+      updateHover();
+      updateInspector();
+      requestDraw();
+      scheduleRefresh(0);
+    } catch (err) {
+      renderAuthArea();
+      markApiFailure(err, true);
+      return;
+    }
+
+    setInterval(() => {
+      if (!document.hidden) refreshView();
+    }, POLL_MS);
+    setInterval(tickPoints, 300);
+    setInterval(() => {
+      if (!document.hidden && state.token) refreshMe();
+    }, 20000);
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) return;
+      scheduleRefresh(0);
+      if (state.token) refreshMe();
+    });
+  }
+
+  init();
+})();
