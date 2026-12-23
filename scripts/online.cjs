@@ -28,22 +28,41 @@ const stripAnsi = (s) => s.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, '');
 
 let serverChild = null;
 let tunnelChild = null;
+let restartTimer = null;
 let stopping = false;
 let currentUrl = '';
 let handledUrl = '';
 
+function killTree(child) {
+  if (!child || child.killed) return;
+  try {
+    if (process.platform === 'win32') {
+      spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
+    } else {
+      child.kill();
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
 function stopChildren() {
   if (stopping) return;
   stopping = true;
-  for (const child of [tunnelChild, serverChild]) {
-    if (child && !child.killed) {
-      try {
-        child.kill();
-      } catch {
-        /* ignore */
-      }
-    }
+  if (restartTimer) {
+    clearTimeout(restartTimer);
+    restartTimer = null;
   }
+  for (const child of [tunnelChild, serverChild]) killTree(child);
+}
+
+function scheduleTunnelRestart(reason) {
+  if (stopping || restartTimer) return;
+  console.error(`[online] ${reason}，4 秒后自动重建隧道（不需要重新运行命令）...`);
+  restartTimer = setTimeout(() => {
+    restartTimer = null;
+    if (!stopping) startTunnel();
+  }, 4000);
 }
 
 process.on('SIGINT', () => {
@@ -148,6 +167,16 @@ function startTunnel() {
     : spawn('npx', ['--yes', 'tunnelmole', String(PORT)], { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'] });
 
   let buf = '';
+  let gotUrl = false;
+  let childDead = false;
+  const watchdog = setTimeout(() => {
+    if (stopping || gotUrl || childDead || tunnelChild !== child) return;
+    console.error('[online] 隧道 60 秒内没有拿到公网地址（tunnelmole 服务可能抽风），正在重建隧道...');
+    childDead = true;
+    tunnelChild = null;
+    killTree(child);
+    scheduleTunnelRestart('隧道超时未就绪');
+  }, 60000);
   const onData = (chunk) => {
     const text = stripAnsi(chunk.toString());
     // 只打印隧道自己的关键信息，避免刷屏
@@ -160,6 +189,7 @@ function startTunnel() {
     if (buf.length > 200000) buf = buf.slice(-100000);
     const matches = buf.match(/https:\/\/[a-z0-9-]+\.tunnelmole\.net/g);
     if (matches && matches.length) {
+      gotUrl = true;
       currentUrl = matches[matches.length - 1];
       handleUrl(currentUrl);
     }
@@ -167,10 +197,11 @@ function startTunnel() {
   child.stdout.on('data', onData);
   child.stderr.on('data', onData);
   child.on('exit', (code) => {
+    childDead = true;
+    clearTimeout(watchdog);
+    if (tunnelChild === child) tunnelChild = null;
     if (stopping) return;
-    console.error(`[online] 隧道进程已退出（code=${code}）。`);
-    stopChildren();
-    process.exit(1);
+    scheduleTunnelRestart(`隧道进程已退出（code=${code}）`);
   });
   tunnelChild = child;
 }
