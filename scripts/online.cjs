@@ -32,6 +32,9 @@ let restartTimer = null;
 let stopping = false;
 let currentUrl = '';
 let handledUrl = '';
+let healthTimer = null;
+let healthChecking = false;
+let healthFails = 0;
 
 function killTree(child) {
   if (!child || child.killed) return;
@@ -156,10 +159,59 @@ function updateConfigAndPush(url) {
 function handleUrl(url) {
   if (!url || url === handledUrl) return;
   handledUrl = url;
+  healthFails = 0;
   updateConfigAndPush(url);
 }
 
+async function publicHealthy(url) {
+  try {
+    const res = await fetch(url + '/api/health', {
+      signal: AbortSignal.timeout(12000),
+      headers: { 'cache-control': 'no-cache' },
+    });
+    if (!res.ok) return false;
+    const data = await res.json().catch(() => null);
+    return !!(data && data.ok === true);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 免费隧道的域名可能被服务端悄悄回收（客户端进程还在、但公网已经 404），
+ * 或连接假死。这里每 20 秒从公网实测一次 /api/health，连续 2 次失败就重建隧道。
+ */
+function startHealthWatch() {
+  if (healthTimer) return;
+  healthTimer = setInterval(async () => {
+    if (stopping || healthChecking || !currentUrl) return;
+    healthChecking = true;
+    const url = currentUrl;
+    const ok = await publicHealthy(url);
+    healthChecking = false;
+    if (stopping || url !== currentUrl) return;
+    if (ok) {
+      healthFails = 0;
+      return;
+    }
+    healthFails++;
+    console.error(`[online] 公网隧道健康检查失败（${healthFails}/2）：${url}`);
+    if (healthFails >= 2) {
+      healthFails = 0;
+      const dead = tunnelChild;
+      tunnelChild = null;
+      killTree(dead);
+      currentUrl = '';
+      handledUrl = '';
+      scheduleTunnelRestart('公网隧道已失效（域名被回收或连接假死）');
+    }
+  }, 20000);
+  if (healthTimer.unref) healthTimer.unref();
+}
+
 function startTunnel() {
+  handledUrl = '';
+  healthFails = 0;
   const isWin = process.platform === 'win32';
   console.log(`[online] 正在创建公网 HTTPS 隧道（tunnelmole → 127.0.0.1:${PORT}）...`);
   const child = isWin
@@ -233,6 +285,7 @@ function startTunnel() {
   }
 
   startTunnel();
+  startHealthWatch();
 
   // 等待第一个隧道地址；超时给出提示但保持运行（隧道可能只是慢）
   setTimeout(() => {
