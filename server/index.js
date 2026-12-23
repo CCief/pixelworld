@@ -184,7 +184,7 @@ function generateTempUsername() {
  */
 function createTempAccount(username) {
   const now = Date.now();
-  const expiresAt = now + G.TEMP_TTL_MS;
+  const expiresAt = G.TEMP_TTL_MS > 0 ? now + G.TEMP_TTL_MS : 0;
   const insert = db.prepare(
     'INSERT INTO users(username, points, last_regen, created_at, expires_at) VALUES(?, ?, ?, ?, ?)'
   );
@@ -222,7 +222,7 @@ async function handleRegister(req, res, ip) {
   if (!limitRegister(ip)) throw new HttpError(429, 'RATE_LIMITED', '注册太频繁，请稍后再试');
 
   const created = createTempAccount(username);
-  const session = auth.createSession(db, created.id, G.TEMP_TTL_MS, created.now);
+  const session = auth.createSession(db, created.id, created.now);
   sendJson(res, 201, { token: session.token, user: game.getMe(db, created.id) });
 }
 

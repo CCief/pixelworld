@@ -10,16 +10,16 @@ function hashToken(token) {
   return crypto.createHash('sha256').update(String(token)).digest('hex');
 }
 
-function createSession(db, userId, ttlMs, now = Date.now()) {
+function createSession(db, userId, now = Date.now()) {
   const token = crypto.randomBytes(32).toString('base64url');
-  const expiresAt = now + ttlMs;
+  // expires_at 固定写 0：临时账号永久有效，不过期
   db.prepare('INSERT INTO sessions(token_hash, user_id, created_at, expires_at) VALUES(?, ?, ?, ?)').run(
     hashToken(token),
     userId,
     now,
-    expiresAt
+    0
   );
-  return { token, expiresAt };
+  return { token };
 }
 
 /**
@@ -30,7 +30,6 @@ function findSessionUser(db, token) {
     return { error: 'UNAUTHORIZED', message: '请先点右上角「临时注册」' };
   }
   const key = hashToken(token);
-  const now = Date.now();
   const row = db
     .prepare(
       `SELECT s.expires_at AS session_expires,
@@ -40,14 +39,7 @@ function findSessionUser(db, token) {
     )
     .get(key);
   if (!row) return { error: 'UNAUTHORIZED', message: '登录凭据无效，请重新临时注册' };
-
-  if (row.session_expires <= now) {
-    db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(key);
-    return { error: 'TEMP_EXPIRED', message: '临时账号已过期，请重新注册' };
-  }
-  if (row.expires_at && row.expires_at <= now) {
-    return { error: 'TEMP_EXPIRED', message: '临时账号已过期，请重新注册' };
-  }
+  // 临时账号与登录凭据永久有效：不再检查 expires_at（旧库里的历史到期时间也一并忽略）
   return { user: row };
 }
 

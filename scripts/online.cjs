@@ -120,7 +120,7 @@ function updateConfigAndPush(url) {
   console.log('\n============================================================');
   console.log('  公网后端 : ' + url);
   console.log('  Pages 前端: ' + pages);
-  console.log('  数据位置 : ' + path.join(ROOT, 'data', 'pixelworld.db') + ' （只存在本机）');
+  console.log('  数据位置 : ' + path.join(ROOT, 'data') + ' 文件夹（全部数据都在这里，只存在本机）');
   if (changed) {
     console.log(
       pushed

@@ -77,7 +77,7 @@
 
   const FALLBACK_META = {
     startPoints: 20,
-    tempTtlMs: 7 * 86400000,
+    tempTtlMs: 0,
     regenIntervalMs: 15000,
     pointCap: 100,
     paintCost: 1,
@@ -274,21 +274,33 @@
     const top = cy - H / (2 * zoom);
     const sxOf = (wx) => (wx - cx) * zoom + W / 2;
     const syOf = (wy) => (wy - cy) * zoom + H / 2;
-    const size = CHUNK * zoom;
 
     // 1) 绘制视野内的非空区块
+    // 以设备像素整数坐标绘制每个区块，相邻区块共用同一条边界（round 同一个表达式），
+    // 避免非整数缩放 / 高 DPI 下区块之间出现 1px 缝隙（即放大时看到的黑线）。
+    const dprW = Math.round(W * dpr);
+    const dprH = Math.round(H * dpr);
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.imageSmoothingEnabled = zoom < 1;
     const markSize = Math.max(2, Math.min(4, zoom * 0.26));
     for (const m of chunkMeta.values()) {
-      const sx = sxOf(m.cx * CHUNK);
-      const sy = syOf(m.cy * CHUNK);
-      if (sx + size < 0 || sy + size < 0 || sx > W || sy > H) continue;
+      const px0 = Math.round(sxOf(m.cx * CHUNK) * dpr);
+      const py0 = Math.round(syOf(m.cy * CHUNK) * dpr);
+      const px1 = Math.round(sxOf((m.cx + 1) * CHUNK) * dpr);
+      const py1 = Math.round(syOf((m.cy + 1) * CHUNK) * dpr);
+      if (px1 < 0 || py1 < 0 || px0 > dprW || py0 > dprH) continue;
       const ch = chunkCache.get(chunkKey(m.cx, m.cy));
       if (!ch) continue;
-      ctx.drawImage(ch.canvas, sx, sy, size, size);
+      ctx.drawImage(ch.canvas, px0, py0, px1 - px0, py1 - py0);
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.imageSmoothingEnabled = zoom < 1;
 
-      // 放大时给带护盾的像素画一个天蓝色小角标
-      if (zoom >= 8 && ch.shielded && ch.shielded.length) {
+    // 护盾角标（使用 CSS 坐标，配合上面的 dpr 变换）
+    if (zoom >= 8) {
+      for (const m of chunkMeta.values()) {
+        const ch = chunkCache.get(chunkKey(m.cx, m.cy));
+        if (!ch || !ch.shielded || !ch.shielded.length) continue;
         for (const sp of ch.shielded) {
           const mx = sxOf(sp.x) + zoom - markSize - 1.5;
           const my = syOf(sp.y) + 1.5;
@@ -716,17 +728,12 @@
 
   function handleSessionLost(err) {
     if (!state.token) return;
-    const msg = (err && err.message) || '临时账号已过期，请重新注册';
+    const msg = (err && err.message) || '登录凭据已失效，请重新注册临时账号';
     clearAuth();
     renderAuthArea();
     updateInspector();
     requestDraw();
     toast(msg, 'warn', 3200);
-  }
-
-  function tempTtlDays() {
-    const ttl = state.meta && typeof state.meta.tempTtlMs === 'number' ? state.meta.tempTtlMs : FALLBACK_META.tempTtlMs;
-    return Math.max(1, Math.round(ttl / 86400000));
   }
 
   function renderAuthArea() {
@@ -741,10 +748,9 @@
         h('div', { class: 'points-main' }, h('span', { class: 'points-label' }, '积分'), h('strong', { id: 'pointsValue' }, String(state.points))),
         h('span', { class: 'regen', id: 'regenText' }, '')
       );
-      const expiresText = state.me.expiresAt ? new Date(state.me.expiresAt).toLocaleString('zh-CN') : '';
       const chip = h(
         'div',
-        { class: 'user-chip', title: expiresText ? '临时账号 · 有效期至 ' + expiresText : '临时账号' },
+        { class: 'user-chip', title: '临时账号 · 永久有效' },
         h('span', { class: 'avatar', 'aria-hidden': 'true' }, (state.me.username || '?').slice(0, 1)),
         h('span', { class: 'username' }, state.me.username),
         h('span', { class: 'tag' }, '临时')
@@ -856,13 +862,7 @@
   function openRegister() {
     const errBox = $('registerError');
     if (errBox) errBox.classList.add('hidden');
-    updateRegisterHint();
     openModal($('registerModal'));
-  }
-
-  function updateRegisterHint() {
-    const el = $('regTtlText');
-    if (el) el.textContent = tempTtlDays() + ' 天';
   }
 
   function confirmAction({ title, message, okText = '继续', cancelText = '取消' }) {
@@ -906,9 +906,8 @@
     if (!list) return;
     const m = state.meta || FALLBACK_META;
     const regenSec = Math.round(m.regenIntervalMs / 1000);
-    const tempDays = Math.max(1, Math.round(m.tempTtlMs / 86400000));
     const items = [
-      `点右上角「临时注册」立即创建临时账号（昵称可选，留空随机），送 <b>${m.startPoints} 积分</b>；所有账号都是临时账号，<b>${tempDays} 天</b>后自动过期，不需要密码和邮箱。`,
+      `点右上角「临时注册」立即创建临时账号（昵称可选，留空随机），送 <b>${m.startPoints} 积分</b>；所有账号都是临时账号，<b>永久有效、不会过期</b>，不需要密码和邮箱。`,
       `积分自动恢复：每 <b>${regenSec} 秒 +1</b>，最多储存 <b>${m.pointCap}</b> 积分。离线时间也会累积，直到上限。`,
       `绘制 / 改色：点击任意像素消耗 <b>${m.paintCost} 积分</b>；如果目标颜色和当前一样，不扣分。`,
       `占领：覆盖别人<b>没有护盾</b>的像素后，这个像素就归你了。`,
@@ -927,11 +926,7 @@
       return;
     }
     const s = state.me.stats || { pixels: 0, shields: 0 };
-    let extra = '';
-    if (state.me.expiresAt) {
-      extra = ' · 临时账号有效期至 ' + new Date(state.me.expiresAt).toLocaleString('zh-CN');
-    }
-    line.textContent = `我的数据：${s.pixels} 个像素 · ${s.shields} 层护盾${extra}`;
+    line.textContent = `我的数据：${s.pixels} 个像素 · ${s.shields} 层护盾 · 临时账号永久有效`;
   }
 
   function openHelp() {
@@ -1489,7 +1484,6 @@
     state.token = readToken();
     setTool('paint');
     renderRules();
-    updateRegisterHint();
     bindEvents();
     renderAuthArea();
     resizeCanvas();
@@ -1501,7 +1495,6 @@
       if (state.token) await refreshMe();
       renderAuthArea();
       renderRules();
-      updateRegisterHint();
       updateCostLabels();
       updateZoomLabel();
       buildPalette();

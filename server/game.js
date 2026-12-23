@@ -58,7 +58,8 @@ function publicUser(user, now) {
     username: user.username,
     isTemp: true,
     createdAt: user.created_at,
-    expiresAt: user.expires_at,
+    // 临时账号永久有效
+    expiresAt: null,
     ...pointsState(user, now),
   };
 }

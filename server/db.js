@@ -78,6 +78,8 @@ function openDb(file) {
   db.exec('PRAGMA busy_timeout = 5000');
   upgradeLegacySchema(db);
   db.exec(SCHEMA);
+  // 临时账号现已改为永久有效：把旧库里遗留的到期时间统一归零（0 = 永不过期），保留原有账号与像素数据
+  db.exec('UPDATE users SET expires_at = 0 WHERE expires_at <> 0; UPDATE sessions SET expires_at = 0 WHERE expires_at <> 0;');
   db.prepare("INSERT OR IGNORE INTO kv(k, v) VALUES('rev', '0')").run();
   return db;
 }

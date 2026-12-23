@@ -72,7 +72,6 @@ try {
   console.log(`server ready at ${base} (temp data: ${dataDir})`);
 
   // ---- meta & static ----
-  let tempTtlMs = 0;
   {
     const { status, data, headers } = await call('GET', '/api/meta');
     ok('meta 200', status === 200);
@@ -80,8 +79,7 @@ try {
     ok('world is 1e8 x 1e8', data.worldSize === 100000000 && data.chunksPerAxis === 100000000 / data.chunkSize);
     ok('16 colors', Array.isArray(data.colors) && data.colors.length === 16);
     ok('economy defaults', data.startPoints === 20 && data.paintCost === 1 && data.shieldCost === 1 && data.pointCap === 100);
-    ok('temp account ttl exposed (7 days)', data.tempTtlMs === 7 * 86400000 && data.guestTtlMs === undefined, data.tempTtlMs);
-    tempTtlMs = data.tempTtlMs;
+    ok('temp accounts never expire (ttl = 0)', data.tempTtlMs === 0 && data.guestTtlMs === undefined, data.tempTtlMs);
   }
 
   // ---- temp registration (no password, username optional) ----
@@ -92,7 +90,7 @@ try {
   const idA = regA.data.user.id;
   ok('A starts with 20 points', regA.data.user.points === 20);
   ok('A is marked as temp account', regA.data.user.isTemp === true && regA.data.user.isGuest === undefined);
-  ok('A has expiry ~ 7 days from now', Math.abs(regA.data.user.expiresAt - (Date.now() + tempTtlMs)) < 60_000, regA.data.user.expiresAt);
+  ok('A never expires (expiresAt = null)', regA.data.user.expiresAt === null, regA.data.user.expiresAt);
   ok('register response has token & stats', typeof tokenA === 'string' && regA.data.user.stats.pixels === 0);
 
   const regB = await call('POST', '/api/register', { body: { username: `B_${suffix}` } });
@@ -252,7 +250,7 @@ try {
     const me = await call('GET', '/api/me', { token: tokenA });
     ok('/api/me returns stats', me.status === 200 && me.data.user.stats.pixels === 1 && me.data.user.stats.shields === 1, me.data);
     ok('/api/me reports regen info', typeof me.data.user.regenIntervalMs === 'number' && typeof me.data.user.nextPointInMs === 'number', me.data.user);
-    ok('/api/me marks temp account', me.data.user.isTemp === true && typeof me.data.user.expiresAt === 'number');
+    ok('/api/me marks temp account', me.data.user.isTemp === true && me.data.user.expiresAt === null);
 
     const regE = await call('POST', '/api/register', { body: { username: `E_${suffix}` } });
     const out = await call('POST', '/api/logout', { token: regE.data.token, body: {} });
@@ -261,24 +259,26 @@ try {
     ok('token revoked after logout', afterOut.status === 401 && afterOut.data.error.code === 'UNAUTHORIZED', afterOut.data);
   }
 
-  // ---- temp account expiry (write DB column directly to simulate time passing) ----
+  // ---- temp accounts never expire (even if legacy expiry columns hold a past timestamp) ----
   {
     const regD = await call('POST', '/api/register', { body: { username: `D_${suffix}` } });
     const tD = regD.data.token;
     const idD = regD.data.user.id;
     const before = await call('GET', '/api/me', { token: tD });
-    ok('D works before expiry', before.status === 200);
+    ok('D works before time-travel', before.status === 200);
 
     const db = new DatabaseSync(path.join(dataDir, 'pixelworld.db'));
-    db.prepare('UPDATE users SET expires_at = ? WHERE id = ?').run(Date.now() - 1000, idD);
+    const past = Date.now() - 1000;
+    db.prepare('UPDATE users SET expires_at = ? WHERE id = ?').run(past, idD);
+    db.prepare('UPDATE sessions SET expires_at = ? WHERE user_id = ?').run(past, idD);
     db.close();
 
-    const meExpired = await call('GET', '/api/me', { token: tD });
-    ok('expired temp account -> 401 TEMP_EXPIRED on /api/me', meExpired.status === 401 && meExpired.data.error.code === 'TEMP_EXPIRED', meExpired.data);
-    const paintExpired = await call('POST', '/api/paint', { token: tD, body: { x: 3000, y: 3000, color: 2 } });
-    ok('expired temp account -> 401 TEMP_EXPIRED on /api/paint', paintExpired.status === 401 && paintExpired.data.error.code === 'TEMP_EXPIRED', paintExpired.data);
-    const protectExpired = await call('POST', '/api/protect', { token: tD, body: { x: 3000, y: 3000 } });
-    ok('expired temp account -> 401 TEMP_EXPIRED on /api/protect', protectExpired.status === 401 && protectExpired.data.error.code === 'TEMP_EXPIRED', protectExpired.data);
+    const meStill = await call('GET', '/api/me', { token: tD });
+    ok('temp account never expires on /api/me', meStill.status === 200 && meStill.data.user.expiresAt === null, meStill.data);
+    const paintStill = await call('POST', '/api/paint', { token: tD, body: { x: 3000, y: 3000, color: 2 } });
+    ok('temp account never expires on /api/paint', paintStill.status === 200 && paintStill.data.type === 'placed', paintStill.data);
+    const protectStill = await call('POST', '/api/protect', { token: tD, body: { x: 3000, y: 3000 } });
+    ok('temp account never expires on /api/protect', protectStill.status === 200 && protectStill.data.type === 'protected', protectStill.data);
   }
 
   // ---- static files ----
