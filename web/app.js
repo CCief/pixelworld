@@ -71,8 +71,6 @@
   const MIN_ZOOM = 0.02;
   const MAX_ZOOM = 64;
   const POLL_MS = 4000;
-  const CHUNK_FETCH_LIMIT = 256;
-  const CHUNK_BATCH = 24;
   const CACHE_LIMIT = 2500;
 
   const FALLBACK_META = {
@@ -127,9 +125,9 @@
   let lastWarnAt = 0;
 
   let actionChain = Promise.resolve();
+  let pendingWrites = 0; // 尚未返回的乐观写入数（期间暂停轮询，优先让写入到达后端）
+  let pendingCost = 0; // 已在界面上预扣、但后端还没确认的积分
   let mePromise = null;
-  let meRefreshTimer = null;
-  let lastZeroRefresh = 0;
   let confirmResolver = null;
   let drag = null;
   let drawScheduled = false;
@@ -521,12 +519,6 @@
     }
   }
 
-  function distToView(m) {
-    const dx = (m.cx + 0.5) * CHUNK - state.view.cx;
-    const dy = (m.cy + 0.5) * CHUNK - state.view.cy;
-    return dx * dx + dy * dy;
-  }
-
   function scheduleRefresh(delay = 120) {
     clearTimeout(refreshTimer);
     refreshTimer = setTimeout(() => {
@@ -535,41 +527,54 @@
     }, delay);
   }
 
-  async function fetchChunks(list) {
-    for (let i = 0; i < list.length; i += CHUNK_BATCH) {
-      const batch = list.slice(i, i + CHUNK_BATCH);
-      const keys = batch.map((m) => chunkKey(m.cx, m.cy)).join(';');
-      const res = await api('/api/chunks/data?keys=' + encodeURIComponent(keys));
-      const chunks = (res && res.chunks) || {};
-      for (const m of batch) {
-        const key = chunkKey(m.cx, m.cy);
-        const data = chunks[key];
-        if (!data) continue;
-        const ch = ensureChunk(m.cx, m.cy, data.rev);
-        ch.pixels.clear();
-        for (const arr of data.pixels) {
-          const lx = arr[0];
-          const ly = arr[1];
-          ch.pixels.set(ly * CHUNK + lx, {
-            x: m.cx * CHUNK + lx,
-            y: m.cy * CHUNK + ly,
-            color: arr[2],
-            shields: arr[3],
-            ownerId: arr[4],
-            ownerName: arr[5],
-          });
-        }
-        ch.rev = data.rev;
-        rebuildChunkCanvas(ch);
-        const entry = chunkMeta.get(key);
-        if (entry) entry.rev = data.rev;
+  // 把 /api/sync 或 /api/chunks/data 返回的区块像素合并进缓存（不会用过期版本覆盖本地更新）
+  function applyChunkData(chunks) {
+    if (!chunks) return;
+    for (const key of Object.keys(chunks)) {
+      const data = chunks[key];
+      if (!data || !Array.isArray(data.pixels)) continue;
+      const parts = key.split(',');
+      const cx = Number(parts[0]);
+      const cy = Number(parts[1]);
+      if (!Number.isInteger(cx) || !Number.isInteger(cy)) continue;
+      const existing = chunkCache.get(key);
+      if (existing && existing.rev >= data.rev) continue;
+      const ch = ensureChunk(cx, cy, data.rev);
+      ch.pixels.clear();
+      for (const arr of data.pixels) {
+        const lx = arr[0];
+        const ly = arr[1];
+        ch.pixels.set(ly * CHUNK + lx, {
+          x: cx * CHUNK + lx,
+          y: cy * CHUNK + ly,
+          color: arr[2],
+          shields: arr[3],
+          ownerId: arr[4],
+          ownerName: arr[5],
+        });
       }
+      ch.rev = data.rev;
+      rebuildChunkCanvas(ch);
+      const entry = chunkMeta.get(key);
+      if (entry) entry.rev = data.rev;
     }
-    requestDraw();
+  }
+
+  function applySyncPayload(res) {
+    const nextMeta = new Map();
+    for (const item of res.chunkMeta || []) {
+      nextMeta.set(item[0] + ',' + item[1], { cx: item[0], cy: item[1], rev: item[2] });
+    }
+    chunkMeta = nextMeta;
+    applyChunkData(res.chunks || {});
   }
 
   async function refreshView() {
     if (!state.meta) return;
+    if (pendingWrites > 0) {
+      scheduleRefresh(250);
+      return;
+    }
     if (refreshInFlight) {
       refreshAgain = true;
       return;
@@ -577,34 +582,33 @@
     refreshInFlight = true;
     try {
       const bbox = visibleWorldBBox();
-      const qs = new URLSearchParams({
-        x1: String(bbox.x1),
-        y1: String(bbox.y1),
-        x2: String(bbox.x2),
-        y2: String(bbox.y2),
+      const have = {};
+      for (const [key, ch] of chunkCache) {
+        if (chunkMeta.has(key)) have[key] = ch.rev;
+      }
+      // 一次往返同时拿到视野内区块 meta 和缺失的像素数据
+      const res = await api('/api/sync', {
+        method: 'POST',
+        body: {
+          x1: bbox.x1,
+          y1: bbox.y1,
+          x2: bbox.x2,
+          y2: bbox.y2,
+          cx: state.view.cx,
+          cy: state.view.cy,
+          have,
+        },
       });
-      const res = await api('/api/chunks/meta?' + qs.toString());
-      const nextMeta = new Map();
-      for (const item of res.chunks) {
-        nextMeta.set(item[0] + ',' + item[1], { cx: item[0], cy: item[1], rev: item[2] });
+      if (pendingWrites > 0) {
+        // 请求期间用户又落了笔，丢弃这次可能较旧的区块快照，等写入完成后再拉
+        refreshAgain = true;
+        return;
       }
-      chunkMeta = nextMeta;
-
-      const stale = [];
-      for (const m of chunkMeta.values()) {
-        const cached = chunkCache.get(chunkKey(m.cx, m.cy));
-        if (!cached || cached.rev !== m.rev) stale.push(m);
-      }
-
+      applySyncPayload(res);
       if (res.truncated) {
         throttledWarn('当前视野内像素块过多，只显示了部分内容，放大后可查看全部');
       }
-      if (stale.length > CHUNK_FETCH_LIMIT) {
-        stale.sort((a, b) => distToView(a) - distToView(b));
-        stale.length = CHUNK_FETCH_LIMIT;
-        throttledWarn('视野内像素块较多，已优先加载画面中心附近，放大可查看更完整');
-      }
-      if (stale.length) await fetchChunks(stale);
+      if (res.more) refreshAgain = true;
 
       state.loadedOnce = true;
       markApiOk();
@@ -687,14 +691,20 @@
   function tickPoints() {
     if (!state.me) return;
     updatePointsUI();
-    const rem = currentRemainingMs();
-    if (rem !== null && rem <= 0) {
-      const now = performance.now();
-      if (now - lastZeroRefresh > 1500) {
-        lastZeroRefresh = now;
-        refreshMe();
+    // 本地推进自动恢复倒计时（真正扣分/加分仍以后端响应为准，避免每 15 秒多打一次隧道请求）
+    let guard = 0;
+    while (state.points < state.pointCap && guard++ < 20) {
+      const rem = currentRemainingMs();
+      if (rem === null || rem > 0) break;
+      state.points = Math.min(state.pointCap, state.points + 1);
+      if (state.points >= state.pointCap) {
+        state.nextPointInMs = null;
+      } else {
+        state.nextPointInMs = state.regenIntervalMs;
+        state.nextPointAt = performance.now();
       }
     }
+    updatePointsUI();
   }
 
   function refreshMe() {
@@ -823,16 +833,14 @@
       cancelText: '取消',
     });
     if (!ok) return;
-    try {
-      await api('/api/logout', { method: 'POST', body: {} });
-    } catch {
-      /* 即使请求失败也清除本地登录态 */
-    }
+    // 先清本地登录态并立即更新界面，注销请求在后台发出（不必等 1~2 秒隧道往返）
+    const req = api('/api/logout', { method: 'POST', body: {} }).catch(() => {});
     clearAuth();
     renderAuthArea();
     updateInspector();
     requestDraw();
     toast('已退出，可随时重新临时注册', 'info', 2000);
+    void req;
   }
 
   // =========================================================================
@@ -1114,11 +1122,13 @@
   // 落笔 / 加护盾
   // =========================================================================
 
-  function applyPointsFromResponse(res) {
+  function applyPointsFromResponse(res, reservedCost = 0) {
+    pendingCost = Math.max(0, pendingCost - reservedCost);
     if (!res || typeof res.points !== 'number') return;
-    state.points = res.points;
     if (typeof res.pointCap === 'number') state.pointCap = res.pointCap;
     if (typeof res.regenIntervalMs === 'number') state.regenIntervalMs = res.regenIntervalMs;
+    // 后端结果减去仍在队列里的预扣分，避免连续点击时积分显示回弹
+    state.points = Math.max(0, Math.min(state.pointCap, res.points - pendingCost));
     state.nextPointInMs = typeof res.nextPointInMs === 'number' ? res.nextPointInMs : null;
     state.nextPointAt = performance.now();
     if (state.me) {
@@ -1130,27 +1140,57 @@
     updatePointsUI();
   }
 
-  function scheduleMeRefresh() {
-    clearTimeout(meRefreshTimer);
-    meRefreshTimer = setTimeout(() => {
-      if (state.token) refreshMe();
-    }, 800);
+  // 乐观更新：立即改本地缓存并重绘（不改区块 rev；等后端响应后再以权威数据覆盖）
+  function writePixelLocal(x, y, pixel) {
+    const cx = Math.floor(x / CHUNK);
+    const cy = Math.floor(y / CHUNK);
+    const key = chunkKey(cx, cy);
+    let ch = chunkCache.get(key);
+    if (!ch) {
+      if (!pixel) return null;
+      ch = ensureChunk(cx, cy, 0);
+    }
+    const lx = x - cx * CHUNK;
+    const ly = y - cy * CHUNK;
+    const idx = ly * CHUNK + lx;
+    const prev = ch.pixels.get(idx) || null;
+    if (pixel) ch.pixels.set(idx, pixel);
+    else ch.pixels.delete(idx);
+    rebuildChunkCanvas(ch);
+    if (pixel && !chunkMeta.has(key)) chunkMeta.set(key, { cx, cy, rev: ch.rev || 0 });
+    requestDraw();
+    return prev;
   }
 
-  function applyMutation(res) {
-    applyPixelToCache(res.pixel, res.chunkRev);
-    applyPointsFromResponse(res);
+  function reserveOptimisticCost(cost) {
+    const wasCapped = state.points >= state.pointCap;
+    pendingCost += cost;
+    state.points = Math.max(0, state.points - cost);
+    if (wasCapped) {
+      state.nextPointInMs = state.regenIntervalMs;
+      state.nextPointAt = performance.now();
+    }
+    updatePointsUI();
+  }
+
+  function rollbackOptimistic(x, y, prev, cost) {
+    writePixelLocal(x, y, prev);
+    pendingCost = Math.max(0, pendingCost - cost);
+    state.points = Math.min(state.pointCap, state.points + cost);
+    updatePointsUI();
     updateInspector();
-    scheduleMeRefresh();
+    requestDraw();
+    refreshMe();
+  }
+
+  function applyMutation(res, reservedCost = 0) {
+    applyPixelToCache(res.pixel, res.chunkRev);
+    applyPointsFromResponse(res, reservedCost);
+    updateInspector();
   }
 
   function enqueueAction(task) {
     actionChain = actionChain.then(async () => {
-      if (!state.me) {
-        openRegister();
-        toast('请先点右上角「临时注册」', 'info');
-        return;
-      }
       try {
         await task();
       } catch (err) {
@@ -1177,6 +1217,10 @@
       return;
     }
     const local = getPixelAt(x, y);
+    if (local && local.color === state.selectedColor) {
+      toast('这个像素已经是该颜色了（未扣积分）', 'info', 1500);
+      return;
+    }
     if (local && local.ownerId !== state.me.id && local.shields > 0) {
       const cost = state.meta ? state.meta.paintCost : 1;
       const ok = await confirmAction({
@@ -1187,20 +1231,56 @@
       });
       if (!ok) return;
     }
+    if (!state.me) return;
+    const cost = state.meta ? state.meta.paintCost : 1;
+    if (state.points < cost) {
+      toast('积分不足，稍等片刻会自动恢复', 'warn', 2800);
+      return;
+    }
+    const latest = getPixelAt(x, y);
+    if (latest && latest.color === state.selectedColor) {
+      toast('这个像素已经是该颜色了（未扣积分）', 'info', 1500);
+      return;
+    }
+    const color = state.selectedColor;
+    const me = state.me;
+    let optimistic;
+    if (!latest) {
+      optimistic = { x, y, color, shields: 0, ownerId: me.id, ownerName: me.username };
+    } else if (latest.ownerId !== me.id && latest.shields > 0) {
+      optimistic = { ...latest, shields: latest.shields - 1 };
+    } else if (latest.ownerId !== me.id) {
+      optimistic = { x, y, color, shields: 0, ownerId: me.id, ownerName: me.username };
+    } else {
+      optimistic = { ...latest, color };
+    }
+    const prev = writePixelLocal(x, y, optimistic);
+    reserveOptimisticCost(cost);
+    updateInspector();
+    pendingWrites++;
+    const finished = () => {
+      pendingWrites = Math.max(0, pendingWrites - 1);
+      scheduleRefresh(60);
+    };
     enqueueAction(async () => {
-      const res = await api('/api/paint', { method: 'POST', body: { x, y, color: state.selectedColor } });
-      applyMutation(res);
-      if (res.type === 'placed') {
-        toast(`已绘制（-${res.charged} 积分）`, 'success', 1600);
-      } else if (res.type === 'painted') {
-        toast((res.tookOver ? '已覆盖并占领该像素' : '已改色') + `（-${res.charged} 积分）`, 'success', 1600);
-      } else if (res.type === 'blocked') {
-        toast(`护盾挡下了这次修改，剩余 ${res.pixel.shields} 层（-${res.charged} 积分）`, 'warn', 2600);
-      } else if (res.type === 'noop') {
-        toast('这个像素已经是该颜色了（未扣积分）', 'info', 1600);
+      try {
+        const res = await api('/api/paint', { method: 'POST', body: { x, y, color } });
+        applyMutation(res, cost);
+        if (res.type === 'placed') {
+          toast(`已绘制（-${res.charged} 积分）`, 'success', 1400);
+        } else if (res.type === 'painted') {
+          toast((res.tookOver ? '已覆盖并占领该像素' : '已改色') + `（-${res.charged} 积分）`, 'success', 1400);
+        } else if (res.type === 'blocked') {
+          toast(`护盾挡下了这次修改，剩余 ${res.pixel.shields} 层（-${res.charged} 积分）`, 'warn', 2400);
+        } else if (res.type === 'noop') {
+          toast('这个像素已经是该颜色了（未扣积分）', 'info', 1400);
+        }
+        scheduleRefresh(50);
+      } catch (err) {
+        rollbackOptimistic(x, y, prev, cost);
+        throw err;
       }
-      scheduleRefresh(50);
-    });
+    }).then(finished, finished);
   }
 
   function doProtect(x, y) {
@@ -1218,12 +1298,30 @@
       toast('只能给自己的像素加护盾', 'warn');
       return;
     }
+    const cost = state.meta ? state.meta.shieldCost : 1;
+    if (state.points < cost) {
+      toast('积分不足，稍等片刻会自动恢复', 'warn', 2800);
+      return;
+    }
+    const prev = writePixelLocal(x, y, { ...local, shields: local.shields + 1 });
+    reserveOptimisticCost(cost);
+    updateInspector();
+    pendingWrites++;
+    const finished = () => {
+      pendingWrites = Math.max(0, pendingWrites - 1);
+      scheduleRefresh(60);
+    };
     enqueueAction(async () => {
-      const res = await api('/api/protect', { method: 'POST', body: { x, y } });
-      applyMutation(res);
-      toast(`护盾 +1，当前 ${res.pixel.shields} 层（-${res.charged} 积分）`, 'success', 1800);
-      scheduleRefresh(50);
-    });
+      try {
+        const res = await api('/api/protect', { method: 'POST', body: { x, y } });
+        applyMutation(res, cost);
+        toast(`护盾 +1，当前 ${res.pixel.shields} 层（-${res.charged} 积分）`, 'success', 1600);
+        scheduleRefresh(50);
+      } catch (err) {
+        rollbackOptimistic(x, y, prev, cost);
+        throw err;
+      }
+    }).then(finished, finished);
   }
 
   // =========================================================================
@@ -1489,10 +1587,36 @@
     resizeCanvas();
 
     try {
-      const meta = await api('/api/meta');
-      applyMeta(meta);
+      // 首次加载合并为一次请求：meta + 当前账号 + 视野区块与像素
+      const bbox = visibleWorldBBox();
+      const res = await api('/api/sync', {
+        method: 'POST',
+        body: {
+          bootstrap: true,
+          x1: bbox.x1,
+          y1: bbox.y1,
+          x2: bbox.x2,
+          y2: bbox.y2,
+          cx: state.view.cx,
+          cy: state.view.cy,
+          have: {},
+        },
+      });
+      if (!res || !res.meta) throw new Error('后端返回数据异常');
+      applyMeta(res.meta);
+      if (res.sessionInvalid) {
+        clearAuth();
+        toast('登录凭据已失效，请重新临时注册', 'warn', 2600);
+      } else if (res.user) {
+        applyUser(res.user);
+      }
+      applySyncPayload(res);
+      if (res.truncated) {
+        throttledWarn('当前视野内像素块过多，只显示了部分内容，放大后可查看全部');
+      }
+      if (res.more) setTimeout(() => refreshView(), 80);
+      state.loadedOnce = true;
       markApiOk();
-      if (state.token) await refreshMe();
       renderAuthArea();
       renderRules();
       updateCostLabels();
@@ -1502,7 +1626,6 @@
       updateHover();
       updateInspector();
       requestDraw();
-      scheduleRefresh(0);
     } catch (err) {
       renderAuthArea();
       markApiFailure(err, true);
@@ -1513,9 +1636,6 @@
       if (!document.hidden) refreshView();
     }, POLL_MS);
     setInterval(tickPoints, 300);
-    setInterval(() => {
-      if (!document.hidden && state.token) refreshMe();
-    }, 20000);
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) return;
       scheduleRefresh(0);

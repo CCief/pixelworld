@@ -255,6 +255,22 @@ function parseBBox(url) {
   };
 }
 
+function parseBBoxValues(obj) {
+  const raw = ['x1', 'y1', 'x2', 'y2'].map((k) => obj && obj[k]);
+  if (raw.some((v) => typeof v !== 'number' || !Number.isSafeInteger(v))) {
+    throw new HttpError(400, 'INVALID_BBOX', '视野范围参数无效');
+  }
+  const [x1, y1, x2, y2] = raw;
+  if (x1 > x2 || y1 > y2) throw new HttpError(400, 'INVALID_BBOX', '视野范围参数无效');
+  const max = G.WORLD_SIZE - 1;
+  return {
+    x1: Math.min(Math.max(x1, 0), max),
+    y1: Math.min(Math.max(y1, 0), max),
+    x2: Math.min(Math.max(x2, 0), max),
+    y2: Math.min(Math.max(y2, 0), max),
+  };
+}
+
 function parseKeys(url) {
   const raw = url.searchParams.get('keys') || '';
   if (!raw.trim()) return [];
@@ -322,6 +338,33 @@ async function handleApi(req, res, url, pathname) {
     const body = await readJson(req);
     const result = game.protectPixel(db, user.id, body.x, body.y);
     return sendJson(res, 200, result);
+  }
+
+  if (route === 'POST /api/sync') {
+    const body = await readJson(req, 64 * 1024);
+    const bbox = parseBBoxValues(body);
+    const sync = game.syncView(db, {
+      ...bbox,
+      cx: typeof body.cx === 'number' && Number.isFinite(body.cx) ? body.cx : undefined,
+      cy: typeof body.cy === 'number' && Number.isFinite(body.cy) ? body.cy : undefined,
+      have: body.have,
+    });
+    const out = {
+      chunkMeta: sync.chunkMeta,
+      chunks: sync.chunks,
+      truncated: sync.truncated,
+      more: sync.more,
+    };
+    if (body.bootstrap) {
+      out.meta = game.getMeta();
+      const token = bearerToken(req);
+      if (token) {
+        const found = auth.findSessionUser(db, token);
+        if (found.user) out.user = game.getMe(db, found.user.id);
+        else out.sessionInvalid = true;
+      }
+    }
+    return sendJson(res, 200, out);
   }
 
   if (route === 'GET /api/chunks/meta') {

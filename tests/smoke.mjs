@@ -167,6 +167,27 @@ try {
     ok('empty area returns no chunks', emptyMeta.status === 200 && emptyMeta.data.chunks.length === 0, emptyMeta.data);
     const badMeta = await call('GET', '/api/chunks/meta?x1=5&x2=1&y1=0&y2=10');
     ok('reversed bbox rejected', badMeta.status === 400 && badMeta.data.error.code === 'INVALID_BBOX', badMeta.data);
+
+    // ---- combined /api/sync (one tunnel roundtrip) ----
+    const syncBox = { x1: X - 10, y1: Y - 10, x2: X + 10, y2: Y + 10, cx: X, cy: Y };
+    const sync1 = await call('POST', '/api/sync', { token: tokenA, body: { ...syncBox, bootstrap: true, have: {} } });
+    ok(
+      'sync bootstrap returns meta + user + chunk',
+      sync1.status === 200 && sync1.data.meta.worldSize === 100000000 && sync1.data.user.username === `A_${suffix}` && sync1.data.user.points === 19 && sync1.data.chunkMeta.length === 1 && sync1.data.chunks[key].pixels.length === 1,
+      sync1.data && { meta: !!sync1.data.meta, user: sync1.data.user && sync1.data.user.username, chunks: Object.keys(sync1.data.chunks || {}) }
+    );
+    const syncNoAuth = await call('POST', '/api/sync', { body: { ...syncBox, bootstrap: true, have: {} } });
+    ok('sync bootstrap without token has no user', syncNoAuth.status === 200 && syncNoAuth.data.user === undefined && syncNoAuth.data.meta.worldSize === 100000000 && syncNoAuth.data.sessionInvalid === undefined);
+    const syncInvalid = await call('POST', '/api/sync', { token: 'bogus-token', body: { ...syncBox, bootstrap: true, have: {} } });
+    ok('sync bootstrap reports invalid token without 401', syncInvalid.status === 200 && syncInvalid.data.sessionInvalid === true && syncInvalid.data.user === undefined, syncInvalid.data);
+    const syncHave = await call('POST', '/api/sync', { body: { ...syncBox, have: { [key]: 1 } } });
+    ok('sync skips data for chunks with matching rev', syncHave.status === 200 && Object.keys(syncHave.data.chunks).length === 0 && syncHave.data.chunkMeta.length === 1 && syncHave.data.more === false, syncHave.data);
+    const syncStale = await call('POST', '/api/sync', { body: { ...syncBox, have: { [key]: 0 } } });
+    ok('sync resends data for stale chunks', syncStale.status === 200 && syncStale.data.chunks[key].rev === 1 && syncStale.data.chunks[key].pixels.length === 1, syncStale.data);
+    const syncEmpty = await call('POST', '/api/sync', { body: { x1: 0, y1: 0, x2: 100, y2: 100, have: {} } });
+    ok('sync returns no chunks for empty region', syncEmpty.status === 200 && syncEmpty.data.chunkMeta.length === 0 && Object.keys(syncEmpty.data.chunks).length === 0);
+    const syncBad = await call('POST', '/api/sync', { body: { x1: 5, x2: 1, y1: 0, y2: 10 } });
+    ok('sync rejects reversed bbox', syncBad.status === 400 && syncBad.data.error.code === 'INVALID_BBOX', syncBad.data);
   }
 
   // ---- same color noop / takeover ----

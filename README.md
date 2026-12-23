@@ -171,10 +171,19 @@ tests/
 | GET | `/api/me` | 当前临时账号、积分、下一点倒计时、像素/护盾统计（`expiresAt: null` 表示不过期） |
 | POST | `/api/paint` | `{x, y, color}`，需令牌；返回 `placed / painted / blocked / noop` |
 | POST | `/api/protect` | `{x, y}`，需令牌；给自己的像素 +1 层护盾 |
-| GET | `/api/chunks/meta?x1&y1&x2&y2` | 视野内非空区块及版本号 |
-| GET | `/api/chunks/data?keys=cx,cy;cx,cy` | 区块像素数据（本地坐标 + 归属 + 护盾） |
+| POST | `/api/sync` | 一次请求完成同步：`{x1,y1,x2,y2,cx,cy,have?}` → 视野区块 meta + 缺失/过期区块像素；`bootstrap:true` 时同时返回 `meta`、`user`（带令牌时） |
+| GET | `/api/chunks/meta?x1&y1&x2&y2` | 视野内非空区块及版本号（兼容保留；前端已改用 `/api/sync`） |
+| GET | `/api/chunks/data?keys=cx,cy;cx,cy` | 区块像素数据（本地坐标 + 归属 + 护盾，兼容保留） |
 
 读接口全部公开；写操作与 `/api/me` 需要 `Authorization: Bearer <token>`。已移除旧的 `/api/login` 与 `/api/guest`（均返回 404）。
+
+### 延迟优化说明（针对免费内网穿透每请求约 1.7 秒）
+
+免费 tunnelmole 服务端在海外，且对请求串行转发，每次公网 API 往返约 **1.6~2.2 秒**（本机直连仅 ~2 毫秒）。前端因此做了三项优化：
+
+- **首屏一次请求**：`/api/sync` + `bootstrap:true` 一次返回账号、世界参数和当前视野像素（原来要串行 3~4 次请求，现在 1 次）。
+- **乐观更新**：点击绘制/加护盾后先在本地落色、扣分并重绘，界面 **< 50 毫秒** 响应；后端确认后再用权威像素/积分校正，失败自动回滚并提示。
+- **轮询合并 + 写入优先**：每 4 秒只发 1 个 `/api/sync`（原来 meta + data 两个请求），有未完成写入时暂停轮询；积分恢复倒计时在本地推进，不再每 15 秒请求 `/api/me`。
 
 ---
 

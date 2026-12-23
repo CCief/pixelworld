@@ -348,6 +348,39 @@ function getChunkData(db, keys) {
   return { chunks: out };
 }
 
+/**
+ * 一次请求返回「视野内区块 meta + 客户端缺少或过期的区块数据」。
+ * have 为 { "cx,cy": rev }：客户端已有的区块版本；命中相同 rev 的区块不再下发像素。
+ * 过期区块按距离视野中心由近到远取前 MAX_CHUNK_KEYS 个，减少穿透隧道的往返次数。
+ */
+function syncView(db, { x1, y1, x2, y2, cx, cy, have }) {
+  const metaRes = getChunkMeta(db, x1, y1, x2, y2);
+  const list = metaRes.chunks;
+  const known = have && typeof have === 'object' && !Array.isArray(have) ? have : {};
+  const centerX = Number.isFinite(cx) ? cx : (x1 + x2) / 2;
+  const centerY = Number.isFinite(cy) ? cy : (y1 + y2) / 2;
+  const stale = [];
+  for (const item of list) {
+    const k = item[0] + ',' + item[1];
+    if (Number(known[k]) !== item[2]) stale.push(item);
+  }
+  stale.sort((a, b) => {
+    const dax = (a[0] + 0.5) * G.CHUNK_SIZE - centerX;
+    const day = (a[1] + 0.5) * G.CHUNK_SIZE - centerY;
+    const dbx = (b[0] + 0.5) * G.CHUNK_SIZE - centerX;
+    const dby = (b[1] + 0.5) * G.CHUNK_SIZE - centerY;
+    return dax * dax + day * day - (dbx * dbx + dby * dby);
+  });
+  const chosen = stale.slice(0, G.MAX_CHUNK_KEYS);
+  const data = chosen.length ? getChunkData(db, chosen.map((i) => [i[0], i[1]])).chunks : {};
+  return {
+    chunkMeta: list,
+    chunks: data,
+    truncated: metaRes.truncated,
+    more: stale.length > chosen.length,
+  };
+}
+
 module.exports = {
   getMeta,
   getMe,
@@ -355,6 +388,7 @@ module.exports = {
   protectPixel,
   getChunkMeta,
   getChunkData,
+  syncView,
   publicUser,
   pointsState,
   accruePoints,
