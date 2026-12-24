@@ -18,7 +18,7 @@
    └─ 读写数据 ──▶ Pages Functions：functions/api/[[path]].js（/api/*）
                         │  D1 绑定 env.DB
                         ▼
-                   Cloudflare D1 数据库 pixelworld-db（APAC）：users / sessions / pixels / kv
+                   Cloudflare D1 数据库 pixelworld-db（APAC）：users / sessions / pixels / kv / user_stats / user_daily / task_claims
 ```
 
 > **为什么从「本机 + 免费隧道」迁走了**：免费内网穿透（tunnelmole 等）每次请求约 1.3~2 秒、域名会被服务端悄悄回收（实测撑约 2 小时）、而且后端电脑关机就全站不可用——只适合临时演示，不适合朋友和全球玩家长期玩。迁移前本机的数据已完整导入 D1（7 个账号、169 个像素、2 个会话），`data/pixelworld.db` 仍保留作本地快照。
@@ -29,7 +29,7 @@
 
 | 内容 | 存放位置 | 说明 |
 | --- | --- | --- |
-| 账号、积分、像素、护盾、会话令牌 | **Cloudflare D1** 数据库 `pixelworld-db`（表 `users` / `sessions` / `pixels` / `kv`；`_guard` 仅用于写入并发保护） | `users.password_hash IS NULL` = 临时账号，非 NULL = 正式账号（值是 `pbkdf2$迭代次数$盐$哈希`）；免费额度：每天 500 万行读、10 万行写、5GB 存储 |
+| 账号、积分、像素、护盾、会话令牌、任务进度 | **Cloudflare D1** 数据库 `pixelworld-db`（表 `users` / `sessions` / `pixels` / `kv` / `user_stats` / `user_daily` / `task_claims`；`_guard` 仅用于写入并发保护） | `users.password_hash IS NULL` = 临时账号，非 NULL = 正式账号（值是 `pbkdf2$迭代次数$盐$哈希`）；任务相关：`user_stats` 累计统计、`user_daily` 当日进度、`task_claims` 领取记录；免费额度：每天 500 万行读、10 万行写、5GB 存储 |
 | 当前临时账号的登录凭据 | 浏览器 `localStorage["pw_token"]` | 刷新/重开浏览器自动恢复；清缓存、换设备或退出后无法找回（没有密码） |
 | 后端地址（可选覆盖） | `web/config.js` 的 `window.PIXELWORLD_API_BASE`，或浏览器 `localStorage["pw_api_base"]` | 当前指向 `https://pixelworld-canvas.pages.dev`（末尾不要加斜杠） |
 | 静态页面（HTML/CSS/JS） | Cloudflare Pages（`web/`）+ GitHub Pages（`web/`） | 只有代码，无玩家数据 |
@@ -52,12 +52,33 @@ npx wrangler d1 export pixelworld-db --remote --output backup.sql
 | 临时账号 | 永久有效 | 点「临时体验」一键创建，昵称 `游客` + 5 位十六进制；无密码；凭据只在当前浏览器 |
 | 正式账号 | 永久有效 | 昵称 2~16 位中文/字母/数字/下划线/短横线 + 密码 6~64 位；任意设备可凭密码登录；昵称全局唯一（不区分大小写，不能与临时账号重名） |
 | 初始积分 | 20 | 每次注册（正式或临时）都送 |
-| 积分恢复 | 每 15 秒 +1，上限 100 | 离线时间也会累积，到上限为止 |
+| 积分恢复 | 每 15 秒 +1，**持有上限 50,000** | 离线时间也会累积，到上限为止；任务奖励也受该上限约束 |
+| 任务栏 | 右上角「任务」按钮（带可领取角标） | 6 个每日任务（北京时间 0 点重置）+ 10 个成就任务，完成后手动点「领取」；见下方任务表 |
 | 绘制 / 改色 | 1 积分 / 次 | 颜色和当前一样时不扣分 |
 | 占领 | — | 覆盖别人**没有护盾**的像素后，该像素归你 |
 | 加护盾 | 1 积分 / 层 | 只能给自己的已有像素加，可无限叠加；自己改色时护盾保留 |
 | 护盾阻挡 | 1 层挡 1 次 | 别人改带护盾的像素：消耗对方 1 积分 + 该像素 1 层护盾，**颜色不变**；护盾耗尽才能覆盖 |
 | 退出账号 | 需二次确认 | 退出即丢弃浏览器里的凭据，之后无法再登录这个临时账号 |
+
+### 任务系统（`TASKS`，数值在 `functions/_lib/config.js` 和 `server/config.js` 两边保持一致）
+
+- 任务进度由**服务端**统计：每次成功的绘制/改色/冲击护盾/加护盾都会更新 `user_stats`（累计）与 `user_daily`（当日），不依赖前端上报。
+- 每日任务按**北京时间 0 点**（`UTC+8`）重置；成就任务每个账号永久一次。
+- 领取奖励时若会超过 50,000 上限，只到账到上限（响应带 `gained` 与 `capped`）；积分已满 50,000 时领取会返回 400 `POINTS_FULL`，提示先花掉一些再领。
+- 领取记录存在 `task_claims`，同一账号可多设备并发领取但只会成功一次（`_guard` + 主键约束）。
+
+| 分类 | 任务 | 条件 | 奖励 |
+| --- | --- | --- | --- |
+| 每日 | 每日签到 | 当天点一下领取 | +30 |
+| 每日 | 每日落笔 ×5 | 当天落笔 5 次（绘制/改色/冲击护盾都算） | +40 |
+| 每日 | 每日落笔 ×20 | 当天落笔 20 次 | +120 |
+| 每日 | 每日护盾 ×3 | 当天加 3 层护盾 | +40 |
+| 每日 | 每日占领 ×1 | 当天占领 1 个别人的无护盾像素 | +50 |
+| 每日 | 每日破盾 ×1 | 当天击破 1 层别人的护盾 | +40 |
+| 成就 | 初次落笔 / 找到手感 / 小画家 / 像素大师 | 累计落笔 1 / 10 / 100 / 1000 次 | +30 / +60 / +200 / +1000 |
+| 成就 | 护盾初体验 / 铜墙铁壁 | 累计加护盾 1 / 100 层 | +30 / +300 |
+| 成就 | 攻城略地 / 破盾专家 | 累计占领 10 次 / 击破 10 层护盾 | +100 / +100 |
+| 成就 | 色彩收集者 / 全色调色盘 | 用 8 / 16 种不同颜色落笔 | +80 / +300 |
 
 ---
 
@@ -99,7 +120,7 @@ D1 没有交互式事务，所以绘制/加护盾采用「乐观并发 + `_guard
 ```bash
 npm start            # http://localhost:8787 ，读写 data/pixelworld.db
 npm run dev          # 改服务端代码自动重启
-npm test             # 100 项 API 冒烟测试（自动起 Node 后端起随机端口 + 临时库）
+npm test             # 130 项 API 冒烟测试（自动起 Node 后端起随机端口 + 临时库）
 ```
 
 打开 `http://localhost:8787` 时前端会自动走同源后端（忽略 `config.js` 里的云端地址），所以本地调试不会污染线上数据。
@@ -108,9 +129,9 @@ npm test             # 100 项 API 冒烟测试（自动起 Node 后端起随机
 
 | 命令 | 说明 |
 | --- | --- |
-| `npm test` | 对本地 Node 后端跑 100 项 API 测试（含正式账号注册/登录/多设备/密码校验/临时账号共存） |
-| `SMOKE_BASE=https://pixelworld-canvas.pages.dev node tests/smoke.mjs` | 对任何已启动的部署（本地 `npm run cf:dev` 或线上）跑同一套 API 测试（最少 96 项，云端模式会跳过直接改 SQLite 文件的那 4 项；会建测试账号并写像素，别对生产频繁跑） |
-| `SMOKE_BASE=http://127.0.0.1:8788 node tests/cloud-concurrency.mjs` | 并发写测试：同一账号 30 个并发落笔应恰好 20 个成功、10 个 402、余额 0；双账号抢同一格；64 区块 key 等 |
+| `npm test` | 对本地 Node 后端跑 130 项 API 测试（含正式账号、任务进度/领取/上限截断/每日重置等） |
+| `SMOKE_BASE=https://pixelworld-canvas.pages.dev node tests/smoke.mjs` | 对任何已启动的部署（本地 `npm run cf:dev` 或线上）跑同一套 API 测试（最少 120 项，云端模式会跳过直接改 SQLite 文件的 10 项；会建测试账号并写像素，别对生产频繁跑） |
+| `SMOKE_BASE=http://127.0.0.1:8788 node tests/cloud-concurrency.mjs` | 并发写测试：同一账号 30 个并发落笔应恰好 20 个成功、10 个 402、余额 0；双账号抢同一格；64 区块 key；并发领同一任务只成功一次；并发落笔任务统计不丢 |
 
 ---
 
@@ -138,7 +159,7 @@ web/                     ★ 纯静态前端（Cloudflare Pages 与 GitHub Pages
 functions/               ★ Cloudflare Pages Functions 后端（生产环境跑这个）
   api/[[path]].js        路由入口：/api/*（与 server/index.js 的路由、返回格式一致）
   _lib/config.js         数值 / 调色板
-  _lib/game.js           D1 版核心逻辑（积分、绘制/护盾/占领、区块查询、_guard 并发重试）
+  _lib/game.js           D1 版核心逻辑（积分、绘制/护盾/占领、任务统计与领取、区块查询、_guard 并发重试）
   _lib/auth.js           SHA-256 令牌哈希、会话
   _lib/errors.js         HttpError
 server/                  本地 Node 后端（功能等价，可用 npm start 离线/局域网玩）
@@ -165,7 +186,9 @@ data/                    本地 Node 模式与迁移前快照（已 .gitignore�
 | GET | `/api/me` | 当前临时账号、积分、下一点倒计时、像素/护盾统计（`expiresAt: null`） |
 | POST | `/api/paint` | `{x, y, color}`，需令牌；返回 `placed / painted / blocked / noop` |
 | POST | `/api/protect` | `{x, y}`，需令牌；给自己的像素 +1 层护盾 |
-| POST | `/api/sync` | 一次请求完成同步：`{x1,y1,x2,y2,cx,cy,have?}` → 视野区块 meta + 缺失/过期区块像素；`bootstrap:true` 时同时返回 `meta`、`user`（带令牌时） |
+| GET | `/api/tasks` | 需令牌；返回当日日期、16 个任务的进度/是否已领/可否领取、`claimableCount`、`points`、`pointCap` |
+| POST | `/api/tasks/claim` | `{id}`，需令牌；领取已完成任务奖励，返回 `{task, reward, gained, capped, points, list}`；未完成 400 `TASK_NOT_DONE`、已领 409 `ALREADY_CLAIMED`、积分已满 400 `POINTS_FULL` |
+| POST | `/api/sync` | 一次请求完成同步：`{x1,y1,x2,y2,cx,cy,have?}` → 视野区块 meta + 缺失/过期区块像素；`bootstrap:true` 时同时返回 `meta`、`user`、`tasks`（带令牌时） |
 | GET | `/api/chunks/meta?x1&y1&x2&y2` | 视野内非空区块及版本号（兼容保留） |
 | GET | `/api/chunks/data?keys=cx,cy;cx,cy` | 区块像素数据（兼容保留） |
 
@@ -173,9 +196,10 @@ data/                    本地 Node 模式与迁移前快照（已 .gitignore�
 
 ### 前端同步策略
 
-- **首屏一次请求**：`/api/sync` + `bootstrap:true` 一次返回账号、世界参数和当前视野像素。
+- **首屏一次请求**：`/api/sync` + `bootstrap:true` 一次返回账号、世界参数、当前视野像素与任务进度。
 - **乐观更新**：点击绘制/加护盾先在本地落色、扣分并重绘，界面立即响应；后端确认后校正，失败回滚并提示。
 - **轮询合并 + 写入优先**：每 4 秒只发 1 个 `/api/sync`，有未完成写入时暂停轮询；积分恢复倒计时在本地推进。
+- **任务栏**：右上角「任务」按钮带可领取数量角标；右侧抽屉保持打开时可在画布上继续作画，后端确认写入约 0.9 秒后刷新任务进度；领取奖励即时更新积分与任务列表。
 
 ---
 
@@ -183,7 +207,8 @@ data/                    本地 Node 模式与迁移前快照（已 .gitignore�
 
 - **中国大陆直连 Cloudflare** 可能出现 SSL 握手很慢/超时（本机实测直连握手 4~15 秒甚至超时；走代理时一次 API 往返约 0.5 秒）；海外玩家与有代理的玩家体验很好。如果以后要照顾没有代理的国内朋友，可以加一台香港/新加坡的轻量服务器做中转，或把后端迁到 VPS（代码现成，`npm start` 即可）。
 - **Cloudflare 免费额度**：Pages Functions 10 万次请求/天，D1 500 万行读/天、10 万行写/天。当前玩法（4 秒一次 sync、每次 1~3 行读）几十人同时在线没问题；人多了需要加大轮询间隔或上付费计划。
-- **无限注册送 20 分** 公开后可能被脚本刷初始积分（正式账号和临时账号都会送）；目前限流是每个 Worker 实例内存桶（每 IP 每小时 60 次注册、登录突发 20 次后每 3 秒 1 次、写像素突发 90 次/每秒 3 次），实例重启会清零，属于「够用但不严谨」。可把 `START_POINTS` 改成 `0`，或后续加验证码/邀请码/任务奖励。
+- **无限注册送 20 分** 公开后可能被脚本刷初始积分（正式账号和临时账号都会送）；目前限流是每个 Worker 实例内存桶（每 IP 每小时 60 次注册、登录突发 20 次后每 3 秒 1 次、写像素突发 90 次/每秒 3 次），实例重启会清零，属于「够用但不严谨」。可把 `START_POINTS` 改成 `0`，或后续加验证码/邀请码；日常任务奖励也提供了一种正向获取积分的途径。
+- 每日任务依赖服务器时间（北京时间 0 点切换），跨时区玩家看到的也是同一个重置时间；任务统计从本功能上线后开始累计，**之前的历史落笔不会回溯计入成就**。
 - 临时账号没有密码，**无法跨设备、清缓存或退出后找回**；正式账号可以跨设备登录，但**忘记密码目前无法重置**（没有邮箱/手机号），也还没有修改密码、注销账号功能。
 - 目前是 4 秒轮询同步，不是 WebSocket 实时推送。
-- 尚未实现：每日签到/任务、WebSocket、举报/管理员、画布导出图片、Canvas 大图分享。
+- 尚未实现：WebSocket 实时推送、举报/管理员、画布导出图片、Canvas 大图分享、任务进度回溯（历史操作）。

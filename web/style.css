@@ -1058,6 +1058,218 @@ body.api-down .view-controls {
   gap: 8px;
 }
 
+/* ============================== 任务栏 ============================== */
+
+.task-badge {
+  display: inline-grid;
+  place-items: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: linear-gradient(135deg, #fb7185, #f59e0b);
+  color: #1b0a05;
+  font-size: 10px;
+  font-weight: 800;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+.task-drawer {
+  position: fixed;
+  top: 64px;
+  right: 14px;
+  z-index: 18;
+  display: flex;
+  flex-direction: column;
+  width: 356px;
+  max-width: calc(100vw - 28px);
+  max-height: calc(100vh - 86px);
+  max-height: calc(100dvh - 86px);
+  border-radius: var(--radius);
+  border: 1px solid var(--line-strong);
+  background: var(--panel-strong);
+  box-shadow: var(--shadow);
+  backdrop-filter: blur(16px);
+  overflow: hidden;
+  animation: drawer-in 0.18s ease both;
+}
+
+@keyframes drawer-in {
+  from {
+    opacity: 0;
+    transform: translateX(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+.task-drawer-head {
+  flex: none;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 14px 14px 12px 16px;
+  border-bottom: 1px solid var(--line);
+}
+
+.task-drawer-head h2 {
+  margin: 0;
+  font-size: 16px;
+  letter-spacing: 0.02em;
+}
+
+.task-sub {
+  margin: 3px 0 0;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+.task-close {
+  font-size: 18px;
+  line-height: 1;
+  color: var(--muted);
+}
+
+.task-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 4px 12px 14px;
+  scrollbar-width: thin;
+}
+
+.task-section-title {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 12px 4px 8px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  color: var(--muted);
+}
+
+.task-section-title span {
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: 0;
+  color: var(--faint);
+}
+
+.task-empty {
+  padding: 26px 10px;
+  text-align: center;
+  font-size: 12px;
+  line-height: 1.8;
+  color: var(--muted);
+}
+
+.task-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 10px 10px 12px;
+  margin-bottom: 8px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: rgba(148, 163, 184, 0.055);
+  transition: border-color 0.16s ease, background 0.16s ease;
+}
+
+.task-item.claimable {
+  border-color: rgba(94, 234, 212, 0.36);
+  background: linear-gradient(135deg, rgba(94, 234, 212, 0.09), rgba(56, 189, 248, 0.035));
+}
+
+.task-item.claimed {
+  opacity: 0.58;
+}
+
+.task-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.task-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.task-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.task-reward {
+  flex: none;
+  font-size: 12px;
+  font-weight: 800;
+  color: #fcd34d;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.task-desc {
+  margin-top: 2px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+.task-progress {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 7px;
+}
+
+.task-bar {
+  flex: 1;
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.16);
+  overflow: hidden;
+}
+
+.task-bar > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, #5eead4, #38bdf8);
+  transition: width 0.25s ease;
+}
+
+.task-item.done .task-bar > span {
+  background: linear-gradient(90deg, #fbbf24, #f59e0b);
+}
+
+.task-count {
+  flex: none;
+  font-size: 10.5px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.task-claim {
+  flex: none;
+  min-width: 62px;
+  padding: 7px 10px;
+  font-size: 12px;
+}
+
 /* ============================== 响应式 ============================== */
 
 @media (max-width: 1180px) {
@@ -1167,6 +1379,17 @@ body.api-down .view-controls {
 
   .modal {
     padding: 20px;
+  }
+
+  .task-drawer {
+    top: 8px;
+    left: 8px;
+    right: 8px;
+    width: auto;
+    max-width: none;
+    max-height: calc(100vh - 16px);
+    max-height: calc(100dvh - 16px);
+    z-index: 40;
   }
 }
 

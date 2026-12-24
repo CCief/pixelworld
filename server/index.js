@@ -403,6 +403,18 @@ async function handleApi(req, res, url, pathname) {
     return sendJson(res, 200, result);
   }
 
+  if (route === 'GET /api/tasks') {
+    const user = requireUser(req);
+    return sendJson(res, 200, game.listTasks(db, user.id));
+  }
+
+  if (route === 'POST /api/tasks/claim') {
+    const user = requireUser(req);
+    if (!limitWrite(ip)) throw new HttpError(429, 'RATE_LIMITED', '操作有点快，请稍后再试');
+    const body = await readJson(req);
+    return sendJson(res, 200, game.claimTask(db, user.id, body.id));
+  }
+
   if (route === 'POST /api/sync') {
     const body = await readJson(req, 64 * 1024);
     const bbox = parseBBoxValues(body);
@@ -423,8 +435,10 @@ async function handleApi(req, res, url, pathname) {
       const token = bearerToken(req);
       if (token) {
         const found = auth.findSessionUser(db, token);
-        if (found.user) out.user = game.getMe(db, found.user.id);
-        else out.sessionInvalid = true;
+        if (found.user) {
+          out.user = game.getMe(db, found.user.id);
+          out.tasks = game.listTasks(db, found.user.id);
+        } else out.sessionInvalid = true;
       }
     }
     return sendJson(res, 200, out);

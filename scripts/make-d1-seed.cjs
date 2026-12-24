@@ -35,12 +35,25 @@ function q(v) {
 
 const lines = [];
 lines.push('-- PixelWorld D1 seed generated from ' + path.basename(dbFile) + ' at ' + new Date().toISOString());
-lines.push('DELETE FROM pixels; DELETE FROM sessions; DELETE FROM users;');
+const hasTable = (name) =>
+  !!db.prepare("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = ?").get(name);
+const hasColumn = (table, col) =>
+  db.prepare(`PRAGMA table_info(${table})`).all().some((r) => r.name === col);
+const hasPassword = hasColumn('users', 'password_hash');
+const hasTasks = hasTable('user_stats') && hasTable('user_daily') && hasTable('task_claims');
+lines.push(
+  'DELETE FROM pixels; DELETE FROM sessions; DELETE FROM users;' +
+    (hasTasks ? ' DELETE FROM task_claims; DELETE FROM user_daily; DELETE FROM user_stats;' : '')
+);
 
-const users = db.prepare('SELECT id, username, points, last_regen, created_at, expires_at FROM users ORDER BY id').all();
+const users = db
+  .prepare(
+    `SELECT id, username, points, last_regen, created_at, expires_at${hasPassword ? ', password_hash' : ''} FROM users ORDER BY id`
+  )
+  .all();
 for (const u of users) {
   lines.push(
-    `INSERT INTO users(id, username, points, last_regen, created_at, expires_at) VALUES(${q(u.id)}, ${q(u.username)}, ${q(u.points)}, ${q(u.last_regen)}, ${q(u.created_at)}, ${q(u.expires_at)});`
+    `INSERT INTO users(id, username, points, last_regen, created_at, expires_at${hasPassword ? ', password_hash' : ''}) VALUES(${q(u.id)}, ${q(u.username)}, ${q(u.points)}, ${q(u.last_regen)}, ${q(u.created_at)}, ${q(u.expires_at)}${hasPassword ? ', ' + q(u.password_hash) : ''});`
   );
 }
 
@@ -56,6 +69,24 @@ for (const p of pixels) {
   lines.push(
     `INSERT INTO pixels(x, y, cx, cy, color, owner_id, shields, updated_at, rev) VALUES(${q(p.x)}, ${q(p.y)}, ${q(p.cx)}, ${q(p.cy)}, ${q(p.color)}, ${q(p.owner_id)}, ${q(p.shields)}, ${q(p.updated_at)}, ${q(p.rev)});`
   );
+}
+
+if (hasTasks) {
+  for (const s of db.prepare('SELECT * FROM user_stats ORDER BY user_id').all()) {
+    lines.push(
+      `INSERT INTO user_stats(user_id, paint_total, placed, painted, taken, broke, shields_added, color_mask, updated_at) VALUES(${q(s.user_id)}, ${q(s.paint_total)}, ${q(s.placed)}, ${q(s.painted)}, ${q(s.taken)}, ${q(s.broke)}, ${q(s.shields_added)}, ${q(s.color_mask)}, ${q(s.updated_at)});`
+    );
+  }
+  for (const d of db.prepare('SELECT * FROM user_daily ORDER BY user_id, day').all()) {
+    lines.push(
+      `INSERT INTO user_daily(user_id, day, paint, shields, taken, broke) VALUES(${q(d.user_id)}, ${q(d.day)}, ${q(d.paint)}, ${q(d.shields)}, ${q(d.taken)}, ${q(d.broke)});`
+    );
+  }
+  for (const c of db.prepare('SELECT * FROM task_claims ORDER BY user_id, task_id, day').all()) {
+    lines.push(
+      `INSERT INTO task_claims(user_id, task_id, day, reward, claimed_at) VALUES(${q(c.user_id)}, ${q(c.task_id)}, ${q(c.day)}, ${q(c.reward)}, ${q(c.claimed_at)});`
+    );
+  }
 }
 
 const revRow = db.prepare("SELECT v FROM kv WHERE k = 'rev'").get();

@@ -98,6 +98,212 @@ function getMe(db, userId) {
 }
 
 // ---------------------------------------------------------------------------
+// 任务系统
+// ---------------------------------------------------------------------------
+
+const TZ_OFFSET_MS = 8 * 60 * 60 * 1000; // 每日任务按北京时间 0 点重置
+const TASK_MAP = new Map(G.TASKS.map((t) => [t.id, t]));
+
+function dayKey(now) {
+  return new Date(now + TZ_OFFSET_MS).toISOString().slice(0, 10);
+}
+
+function emptyStats(userId) {
+  return {
+    user_id: userId,
+    paint_total: 0,
+    placed: 0,
+    painted: 0,
+    taken: 0,
+    broke: 0,
+    shields_added: 0,
+    color_mask: 0,
+    updated_at: 0,
+  };
+}
+
+function loadStats(db, userId) {
+  return db.prepare('SELECT * FROM user_stats WHERE user_id = ?').get(userId) || emptyStats(userId);
+}
+
+function saveStats(db, stats, now) {
+  db.prepare(
+    `INSERT INTO user_stats(user_id, paint_total, placed, painted, taken, broke, shields_added, color_mask, updated_at)
+     VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(user_id) DO UPDATE SET
+       paint_total = excluded.paint_total,
+       placed = excluded.placed,
+       painted = excluded.painted,
+       taken = excluded.taken,
+       broke = excluded.broke,
+       shields_added = excluded.shields_added,
+       color_mask = excluded.color_mask,
+       updated_at = excluded.updated_at`
+  ).run(
+    stats.user_id,
+    stats.paint_total,
+    stats.placed,
+    stats.painted,
+    stats.taken,
+    stats.broke,
+    stats.shields_added,
+    stats.color_mask,
+    now
+  );
+}
+
+function emptyDaily(userId, day) {
+  return { user_id: userId, day, paint: 0, shields: 0, taken: 0, broke: 0 };
+}
+
+function loadDaily(db, userId, day) {
+  return db.prepare('SELECT * FROM user_daily WHERE user_id = ? AND day = ?').get(userId, day) || emptyDaily(userId, day);
+}
+
+function saveDaily(db, daily) {
+  db.prepare(
+    `INSERT INTO user_daily(user_id, day, paint, shields, taken, broke)
+     VALUES(?, ?, ?, ?, ?, ?)
+     ON CONFLICT(user_id, day) DO UPDATE SET
+       paint = excluded.paint,
+       shields = excluded.shields,
+       taken = excluded.taken,
+       broke = excluded.broke`
+  ).run(daily.user_id, daily.day, daily.paint, daily.shields, daily.taken, daily.broke);
+}
+
+function popcount(mask) {
+  let n = 0;
+  let m = Number(mask) || 0;
+  while (m) {
+    m &= m - 1;
+    n++;
+  }
+  return n;
+}
+
+function metricValue(metric, stats, daily) {
+  switch (metric) {
+    case 'checkin':
+      return 1;
+    case 'daily_paint':
+      return Number(daily && daily.paint) || 0;
+    case 'daily_shield':
+      return Number(daily && daily.shields) || 0;
+    case 'daily_taken':
+      return Number(daily && daily.taken) || 0;
+    case 'daily_broke':
+      return Number(daily && daily.broke) || 0;
+    case 'paint_total':
+      return Number(stats.paint_total) || 0;
+    case 'shields_added':
+      return Number(stats.shields_added) || 0;
+    case 'taken':
+      return Number(stats.taken) || 0;
+    case 'broke':
+      return Number(stats.broke) || 0;
+    case 'colors':
+      return popcount(stats.color_mask);
+    default:
+      return 0;
+  }
+}
+
+function publicTask(def, stats, daily, claimedDay, claimedOnce) {
+  const raw = metricValue(def.metric, stats, daily);
+  const done = raw >= def.target;
+  const claimed = def.category === 'daily' ? claimedDay.has(def.id) : claimedOnce.has(def.id);
+  return {
+    id: def.id,
+    category: def.category,
+    title: def.title,
+    desc: def.desc,
+    target: def.target,
+    progress: Math.min(raw, def.target),
+    reward: def.reward,
+    claimed,
+    claimable: done && !claimed,
+  };
+}
+
+function buildTaskList(db, userId, now, user) {
+  const day = dayKey(now);
+  const stats = loadStats(db, userId);
+  const daily = loadDaily(db, userId, day);
+  const claimedDay = new Set(
+    db.prepare('SELECT task_id FROM task_claims WHERE user_id = ? AND day = ?').all(userId, day).map((r) => r.task_id)
+  );
+  const claimedOnce = new Set(
+    db.prepare("SELECT task_id FROM task_claims WHERE user_id = ? AND day = ''").all(userId).map((r) => r.task_id)
+  );
+  const tasks = G.TASKS.map((def) => publicTask(def, stats, daily, claimedDay, claimedOnce));
+  return {
+    day,
+    serverTime: now,
+    tasks,
+    claimableCount: tasks.filter((t) => t.claimable).length,
+    points: user.points,
+    pointCap: G.POINT_CAP,
+  };
+}
+
+function listTasks(db, userId, now = Date.now()) {
+  const user = loadUserById(db, userId);
+  if (!user) throw new HttpError(401, 'UNAUTHORIZED', '请先登录');
+  return buildTaskList(db, userId, now, user);
+}
+
+function claimTask(db, userId, taskId) {
+  const def = typeof taskId === 'string' ? TASK_MAP.get(taskId) : null;
+  if (!def) throw new HttpError(404, 'TASK_NOT_FOUND', '任务不存在');
+
+  return tx(db, () => {
+    const now = Date.now();
+    const user = loadUserById(db, userId);
+    if (!user) throw new HttpError(401, 'UNAUTHORIZED', '请先登录');
+    accruePoints(user, now);
+
+    const day = def.category === 'daily' ? dayKey(now) : '';
+    const existing = db
+      .prepare('SELECT 1 AS x FROM task_claims WHERE user_id = ? AND task_id = ? AND day = ?')
+      .get(userId, def.id, day);
+    if (existing) throw new HttpError(409, 'ALREADY_CLAIMED', '这个奖励已经领取过了');
+
+    const stats = loadStats(db, userId);
+    const daily = def.category === 'daily' ? loadDaily(db, userId, day) : null;
+    const raw = metricValue(def.metric, stats, daily || {});
+    if (raw < def.target) throw new HttpError(400, 'TASK_NOT_DONE', '任务还没完成，继续加油');
+    if (user.points >= G.POINT_CAP) {
+      throw new HttpError(400, 'POINTS_FULL', `积分已达上限 ${G.POINT_CAP}，先花掉一些再领取吧`);
+    }
+
+    const before = user.points;
+    const after = Math.min(G.POINT_CAP, before + def.reward);
+    const gained = after - before;
+    user.points = after;
+    if (after >= G.POINT_CAP) user.last_regen = now;
+    savePoints(db, user);
+    db.prepare('INSERT INTO task_claims(user_id, task_id, day, reward, claimed_at) VALUES(?, ?, ?, ?, ?)').run(
+      userId,
+      def.id,
+      day,
+      gained,
+      now
+    );
+
+    const list = buildTaskList(db, userId, now, user);
+    return {
+      task: list.tasks.find((t) => t.id === def.id),
+      reward: def.reward,
+      gained,
+      capped: gained < def.reward,
+      ...pointsState(user, now),
+      list,
+    };
+  });
+}
+
+// ---------------------------------------------------------------------------
 // 画布 / 像素
 // ---------------------------------------------------------------------------
 
@@ -229,6 +435,24 @@ function paintPixel(db, userId, x, y, color) {
 
     savePoints(db, user);
 
+    // 任务统计：落笔次数、占领、破盾、用过的颜色
+    const stats = loadStats(db, userId);
+    stats.paint_total += 1;
+    if (type === 'placed') stats.placed += 1;
+    else if (type === 'painted') stats.painted += 1;
+    if (type === 'blocked') stats.broke += 1;
+    if (tookOver) stats.taken += 1;
+    if (type === 'placed' || type === 'painted') {
+      stats.color_mask = (Number(stats.color_mask) || 0) | (1 << color);
+    }
+    saveStats(db, stats, now);
+
+    const daily = loadDaily(db, userId, dayKey(now));
+    daily.paint += 1;
+    if (type === 'blocked') daily.broke += 1;
+    if (tookOver) daily.taken += 1;
+    saveDaily(db, daily);
+
     return {
       type,
       charged: G.PAINT_COST,
@@ -267,6 +491,14 @@ function protectPixel(db, userId, x, y) {
       y
     );
     savePoints(db, user);
+
+    // 任务统计：累计/今日护盾层数
+    const stats = loadStats(db, userId);
+    stats.shields_added += 1;
+    saveStats(db, stats, now);
+    const daily = loadDaily(db, userId, dayKey(now));
+    daily.shields += 1;
+    saveDaily(db, daily);
 
     return {
       type: 'protected',
@@ -389,6 +621,8 @@ module.exports = {
   getChunkMeta,
   getChunkData,
   syncView,
+  listTasks,
+  claimTask,
   publicUser,
   pointsState,
   accruePoints,

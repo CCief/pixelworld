@@ -77,4 +77,48 @@ const ok = (name, cond, detail) => {
   ok('second batch group returns pixel data', res.status === 200 && chunk && chunk.pixels.length === 1 && chunk.pixels[0][0] === 3 && chunk.pixels[0][1] === 7, chunk);
 }
 
+// 5) 同一账号并发领取同一个任务：只能成功一次，积分只加一次
+{
+  const suffix = Math.random().toString(36).slice(2, 7);
+  const reg = await call('POST', '/api/register', { body: { username: `Claim_${suffix}` } });
+  const token = reg.data.token;
+  const results = await Promise.all(
+    Array.from({ length: 5 }, () => call('POST', '/api/tasks/claim', { token, body: { id: 'daily_checkin' } }))
+  );
+  const okCount = results.filter((r) => r.status === 200).length;
+  const dup = results.filter((r) => r.status === 409 && r.data && r.data.error && r.data.error.code === 'ALREADY_CLAIMED').length;
+  const other = results.filter((r) => r.status !== 200 && r.status !== 409);
+  ok('concurrent claim: exactly one succeeds, rest ALREADY_CLAIMED', okCount === 1 && dup === 4 && other.length === 0, {
+    okCount,
+    dup,
+    other: other.map((r) => [r.status, r.data]),
+  });
+  const me = await call('GET', '/api/me', { token });
+  ok('concurrent claim: points granted exactly once (20 + 30 = 50)', me.data.user.points === 50, me.data.user && me.data.user.points);
+}
+
+// 6) 同一账号并发落笔：统计与任务进度不丢失（20 次成功 -> paint_total / daily_paint = 20）
+{
+  const suffix = Math.random().toString(36).slice(2, 7);
+  const reg = await call('POST', '/api/register', { body: { username: `Stat_${suffix}` } });
+  const token = reg.data.token;
+  await Promise.all(
+    Array.from({ length: 20 }, (_, i) =>
+      call('POST', '/api/paint', { token, body: { x: 9_100_000 + i, y: 9_100_000, color: (i % 15) + 1 } })
+    )
+  );
+  const tasks = await call('GET', '/api/tasks', { token });
+  const byId = Object.fromEntries((tasks.data.tasks || []).map((t) => [t.id, t]));
+  ok(
+    'concurrent paints keep task progress consistent',
+    tasks.status === 200 &&
+      byId.once_paint_10.progress === 10 &&
+      byId.once_paint_10.claimable === true &&
+      byId.daily_paint_20.progress === 20 &&
+      byId.daily_paint_20.claimable === true &&
+      byId.once_colors_16.progress >= 8,
+    { once10: byId.once_paint_10, daily20: byId.daily_paint_20, colors: byId.once_colors_16 }
+  );
+}
+
 console.log(`\n${pass} checks passed`);

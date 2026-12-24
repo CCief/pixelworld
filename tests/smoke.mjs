@@ -85,7 +85,7 @@ try {
     ok('CORS enabled', headers.get('access-control-allow-origin') === '*');
     ok('world is 1e8 x 1e8', data.worldSize === 100000000 && data.chunksPerAxis === 100000000 / data.chunkSize);
     ok('16 colors', Array.isArray(data.colors) && data.colors.length === 16);
-    ok('economy defaults', data.startPoints === 20 && data.paintCost === 1 && data.shieldCost === 1 && data.pointCap === 100);
+    ok('economy defaults', data.startPoints === 20 && data.paintCost === 1 && data.shieldCost === 1 && data.pointCap === 50000, data.pointCap);
     ok('temp accounts never expire (ttl = 0)', data.tempTtlMs === 0 && data.guestTtlMs === undefined, data.tempTtlMs);
   }
 
@@ -339,6 +339,184 @@ try {
     ok('protect with 0 points -> 402 NO_POINTS', brokeProtect.status === 402 && brokeProtect.data.error.code === 'NO_POINTS', brokeProtect.data);
   }
 
+  // ---- tasks & rewards ----
+  {
+    const regTA = await call('POST', '/api/register', { body: { username: `TaskA_${suffix}` } });
+    const regTB = await call('POST', '/api/register', { body: { username: `TaskB_${suffix}` } });
+    const tA = regTA.data.token;
+    const tB = regTB.data.token;
+    const TX = 40_000_000;
+    const TY = 40_000_000;
+
+    const unauthTasks = await call('GET', '/api/tasks');
+    ok('tasks require login -> 401', unauthTasks.status === 401, unauthTasks.data);
+
+    const list0 = await call('GET', '/api/tasks', { token: tA });
+    ok(
+      'tasks list returns daily + achievement tasks with progress',
+      list0.status === 200 &&
+        /^\d{4}-\d{2}-\d{2}$/.test(list0.data.day) &&
+        list0.data.tasks.length === 16 &&
+        list0.data.pointCap === 50000 &&
+        list0.data.claimableCount === 1,
+      list0.data && { day: list0.data.day, n: list0.data.tasks && list0.data.tasks.length, claimable: list0.data.claimableCount }
+    );
+    const findTask = (list, id) => list.data.tasks.find((t) => t.id === id);
+    ok(
+      'daily check-in starts claimable, other tasks not yet',
+      findTask(list0, 'daily_checkin').claimable === true &&
+        findTask(list0, 'daily_checkin').progress === 1 &&
+        findTask(list0, 'once_paint_1').claimable === false &&
+        findTask(list0, 'once_paint_1').progress === 0,
+      list0.data.tasks.slice(0, 2)
+    );
+
+    const claimUnauth = await call('POST', '/api/tasks/claim', { body: { id: 'daily_checkin' } });
+    ok('claim without login -> 401', claimUnauth.status === 401, claimUnauth.data);
+    const claimUnknown = await call('POST', '/api/tasks/claim', { token: tA, body: { id: 'no_such_task' } });
+    ok('unknown task -> 404 TASK_NOT_FOUND', claimUnknown.status === 404 && claimUnknown.data.error.code === 'TASK_NOT_FOUND', claimUnknown.data);
+    const claimNotDone = await call('POST', '/api/tasks/claim', { token: tA, body: { id: 'once_paint_1' } });
+    ok('incomplete task -> 400 TASK_NOT_DONE', claimNotDone.status === 400 && claimNotDone.data.error.code === 'TASK_NOT_DONE', claimNotDone.data);
+
+    const claimCheckin = await call('POST', '/api/tasks/claim', { token: tA, body: { id: 'daily_checkin' } });
+    ok(
+      'claim daily check-in grants 30 points and returns updated list',
+      claimCheckin.status === 200 &&
+        claimCheckin.data.reward === 30 &&
+        claimCheckin.data.gained === 30 &&
+        claimCheckin.data.capped === false &&
+        claimCheckin.data.points === 50 &&
+        claimCheckin.data.task.claimed === true &&
+        claimCheckin.data.task.claimable === false &&
+        claimCheckin.data.list &&
+        claimCheckin.data.list.claimableCount === 0,
+      claimCheckin.data
+    );
+    const claimAgain = await call('POST', '/api/tasks/claim', { token: tA, body: { id: 'daily_checkin' } });
+    ok('claiming same daily task twice -> 409 ALREADY_CLAIMED', claimAgain.status === 409 && claimAgain.data.error.code === 'ALREADY_CLAIMED', claimAgain.data);
+
+    // A paints 5 pixels with 5 different colors
+    for (let i = 0; i < 5; i++) {
+      const p = await call('POST', '/api/paint', { token: tA, body: { x: TX + i, y: TY, color: i } });
+      assert.equal(p.status, 200, JSON.stringify(p.data));
+    }
+    let listA = await call('GET', '/api/tasks', { token: tA });
+    ok(
+      '5 paints advance daily and achievement progress',
+      findTask(listA, 'daily_paint_5').progress === 5 &&
+        findTask(listA, 'daily_paint_5').claimable === true &&
+        findTask(listA, 'daily_paint_20').progress === 5 &&
+        findTask(listA, 'once_paint_1').claimable === true &&
+        findTask(listA, 'once_paint_10').progress === 5 &&
+        findTask(listA, 'once_colors_8').progress === 5,
+      { daily5: findTask(listA, 'daily_paint_5'), once1: findTask(listA, 'once_paint_1'), colors: findTask(listA, 'once_colors_8') }
+    );
+    const cDaily5 = await call('POST', '/api/tasks/claim', { token: tA, body: { id: 'daily_paint_5' } });
+    ok('claim daily paint x5 adds 40', cDaily5.status === 200 && cDaily5.data.gained === 40 && cDaily5.data.points === 85, cDaily5.data);
+    const cOnce1 = await call('POST', '/api/tasks/claim', { token: tA, body: { id: 'once_paint_1' } });
+    ok('claim first-paint achievement adds 30', cOnce1.status === 200 && cOnce1.data.gained === 30 && cOnce1.data.points === 115, cOnce1.data);
+
+    // protect one own pixel 3 times
+    for (let i = 0; i < 3; i++) {
+      const p = await call('POST', '/api/protect', { token: tA, body: { x: TX, y: TY } });
+      assert.equal(p.status, 200, JSON.stringify(p.data));
+    }
+    listA = await call('GET', '/api/tasks', { token: tA });
+    ok(
+      'shields advance shield tasks',
+      findTask(listA, 'daily_shield_3').claimable === true &&
+        findTask(listA, 'once_shield_1').claimable === true &&
+        findTask(listA, 'once_shield_100').progress === 3,
+      { d: findTask(listA, 'daily_shield_3'), o: findTask(listA, 'once_shield_1') }
+    );
+    const cShieldDaily = await call('POST', '/api/tasks/claim', { token: tA, body: { id: 'daily_shield_3' } });
+    ok('claim daily shields adds 40', cShieldDaily.status === 200 && cShieldDaily.data.points === 152, cShieldDaily.data);
+    const cShieldOnce = await call('POST', '/api/tasks/claim', { token: tA, body: { id: 'once_shield_1' } });
+    ok('claim first-shield achievement adds 30', cShieldOnce.status === 200 && cShieldOnce.data.points === 182, cShieldOnce.data);
+
+    // B attacks A's shielded pixel #0 (breaks 1 shield), then takes over A's unshielded pixel #1
+    const attack = await call('POST', '/api/paint', { token: tB, body: { x: TX, y: TY, color: 9 } });
+    ok('B breaks 1 shield on pixel #0', attack.status === 200 && attack.data.type === 'blocked' && attack.data.pixel.shields === 2, attack.data);
+    const take2 = await call('POST', '/api/paint', { token: tB, body: { x: TX + 1, y: TY, color: 9 } });
+    ok('B takes over unshielded pixel #1', take2.status === 200 && take2.data.type === 'painted' && take2.data.tookOver === true, take2.data);
+    let listB = await call('GET', '/api/tasks', { token: tB });
+    ok(
+      'takeover advances B daily/achievement progress',
+      findTask(listB, 'daily_take_1').claimable === true &&
+        findTask(listB, 'once_take_10').progress === 1 &&
+        findTask(listB, 'daily_broke_1').claimable === true &&
+        findTask(listB, 'once_paint_1').claimable === true,
+      { take: findTask(listB, 'daily_take_1'), broke: findTask(listB, 'daily_broke_1') }
+    );
+    const bTakeClaim = await call('POST', '/api/tasks/claim', { token: tB, body: { id: 'daily_take_1' } });
+    ok('claim daily takeover adds 50', bTakeClaim.status === 200 && bTakeClaim.data.points === 68 && bTakeClaim.data.gained === 50, bTakeClaim.data);
+    const bBrokeClaim = await call('POST', '/api/tasks/claim', { token: tB, body: { id: 'daily_broke_1' } });
+    ok('claim daily shield-break adds 40', bBrokeClaim.status === 200 && bBrokeClaim.data.points === 108 && bBrokeClaim.data.gained === 40, bBrokeClaim.data);
+    const bOncePaint = await call('POST', '/api/tasks/claim', { token: tB, body: { id: 'once_paint_1' } });
+    ok('claim B first-paint achievement adds 30', bOncePaint.status === 200 && bOncePaint.data.points === 138, bOncePaint.data);
+
+    // A paints 3 more colors -> 8 unique colors
+    for (let i = 5; i < 8; i++) {
+      const p = await call('POST', '/api/paint', { token: tA, body: { x: TX + i, y: TY, color: i } });
+      assert.equal(p.status, 200, JSON.stringify(p.data));
+    }
+    listA = await call('GET', '/api/tasks', { token: tA });
+    ok('8 unique colors completes color collector achievement', findTask(listA, 'once_colors_8').progress === 8 && findTask(listA, 'once_colors_8').claimable === true, findTask(listA, 'once_colors_8'));
+    const cColors = await call('POST', '/api/tasks/claim', { token: tA, body: { id: 'once_colors_8' } });
+    ok('claim color collector adds 80', cColors.status === 200 && cColors.data.gained === 80 && cColors.data.points === 259, cColors.data);
+
+    // B's 5th paint to finish daily? not needed. Verify bootstrap sync carries tasks too.
+    const boot = await call('POST', '/api/sync', { token: tA, body: { bootstrap: true, x1: TX, y1: TY, x2: TX + 10, y2: TY + 10, have: {} } });
+    ok(
+      'sync bootstrap includes tasks for logged-in user',
+      boot.status === 200 &&
+        boot.data.tasks &&
+        findTask({ data: { tasks: boot.data.tasks.tasks } }, 'daily_checkin').claimed === true &&
+        boot.data.tasks.claimableCount === 0,
+      boot.data && !!boot.data.tasks
+    );
+  }
+
+  // ---- task cap & daily reset mechanics (Node backend only: needs direct DB access) ----
+  if (!externalBase) {
+    const regCap = await call('POST', '/api/register', { body: { username: `Cap_${suffix}` } });
+    const tCap = regCap.data.token;
+    const idCap = regCap.data.user.id;
+    const capPaint = await call('POST', '/api/paint', { token: tCap, body: { x: 41_000_000, y: 41_000_000, color: 1 } });
+    ok('cap test account painted once', capPaint.status === 200 && capPaint.data.points === 19, capPaint.data);
+
+    const db = new DatabaseSync(path.join(dataDir, 'pixelworld.db'));
+    db.prepare('UPDATE users SET points = ? WHERE id = ?').run(50000, idCap);
+    db.close();
+    const fullClaim = await call('POST', '/api/tasks/claim', { token: tCap, body: { id: 'once_paint_1' } });
+    ok('claim at point cap -> 400 POINTS_FULL', fullClaim.status === 400 && fullClaim.data.error.code === 'POINTS_FULL', fullClaim.data);
+
+    const db2 = new DatabaseSync(path.join(dataDir, 'pixelworld.db'));
+    db2.prepare('UPDATE users SET points = ? WHERE id = ?').run(49990, idCap);
+    db2.close();
+    const cappedClaim = await call('POST', '/api/tasks/claim', { token: tCap, body: { id: 'once_paint_1' } });
+    ok(
+      'claim near cap is truncated and reports gained/capped',
+      cappedClaim.status === 200 && cappedClaim.data.gained === 10 && cappedClaim.data.reward === 30 && cappedClaim.data.capped === true && cappedClaim.data.points === 50000,
+      cappedClaim.data
+    );
+    const fullCheckin = await call('POST', '/api/tasks/claim', { token: tCap, body: { id: 'daily_checkin' } });
+    ok('another claim while at cap -> 400 POINTS_FULL', fullCheckin.status === 400 && fullCheckin.data.error.code === 'POINTS_FULL', fullCheckin.data);
+
+    // daily reset simulation: move today's daily rows/claims to an old day
+    const regDay = await call('POST', '/api/register', { body: { username: `Day_${suffix}` } });
+    const tDay = regDay.data.token;
+    const idDay = regDay.data.user.id;
+    const dayClaim1 = await call('POST', '/api/tasks/claim', { token: tDay, body: { id: 'daily_checkin' } });
+    ok('daily check-in claimable today', dayClaim1.status === 200 && dayClaim1.data.points === 50, dayClaim1.data);
+    const db3 = new DatabaseSync(path.join(dataDir, 'pixelworld.db'));
+    db3.prepare("UPDATE task_claims SET day = '2000-01-01' WHERE user_id = ?").run(idDay);
+    db3.prepare("UPDATE user_daily SET day = '2000-01-01' WHERE user_id = ?").run(idDay);
+    db3.close();
+    const dayClaim2 = await call('POST', '/api/tasks/claim', { token: tDay, body: { id: 'daily_checkin' } });
+    ok('next day (simulated) allows claiming daily check-in again', dayClaim2.status === 200 && dayClaim2.data.points === 80, dayClaim2.data);
+  }
+
   // ---- /api/me & logout ----
   {
     const me = await call('GET', '/api/me', { token: tokenA });
@@ -387,7 +565,7 @@ try {
     const loginAgain = await call('POST', '/api/account/login', { body: { username: `PaintU_${suffix}`, password: 'paint123' } });
     ok(
       'after logout, password login restores the same account and points',
-      loginAgain.status === 200 && loginAgain.data.user.id === regP.data.user.id && loginAgain.data.user.points >= 19 && loginAgain.data.user.points <= 100 && loginAgain.data.user.isTemp === false,
+      loginAgain.status === 200 && loginAgain.data.user.id === regP.data.user.id && loginAgain.data.user.points >= 19 && loginAgain.data.user.points <= 50000 && loginAgain.data.user.isTemp === false,
       loginAgain.data && loginAgain.data.user
     );
   }
@@ -398,6 +576,7 @@ try {
     const html = await res.text();
     ok('serves index.html', res.status === 200 && /text\/html/.test(res.headers.get('content-type') || '') && html.includes('PIXEL WORLD') && html.includes('临时体验') && html.includes('id="authModal"'), res.status);
     ok('index.html has regular login form + temp button', html.includes('type="password"') && html.includes('id="authForm"') && html.includes('id="guestBtn"'));
+    ok('index.html has task drawer', html.includes('id="taskDrawer"') && html.includes('id="taskBody"') && html.includes('任务栏'));
     const css = await fetch(base + '/style.css');
     ok('serves style.css', css.status === 200 && /text\/css/.test(css.headers.get('content-type') || ''));
     const js = await fetch(base + '/app.js');
@@ -408,6 +587,8 @@ try {
       jsText.includes("'/api/account/login'") &&
         jsText.includes("'/api/account/register'") &&
         jsText.includes("'/api/register'") &&
+        jsText.includes("'/api/tasks'") &&
+        jsText.includes("'/api/tasks/claim'") &&
         !jsText.includes("'/api/login'") &&
         !jsText.includes("'/api/guest'")
     );

@@ -308,6 +308,18 @@ async function handleRequest(request, env, url) {
     return json(200, await game.protectPixel(db, userId, body.x, body.y));
   }
 
+  if (route === 'GET /api/tasks') {
+    const userId = await requireUserId(db, request);
+    return json(200, await game.listTasks(db, userId));
+  }
+
+  if (route === 'POST /api/tasks/claim') {
+    const userId = await requireUserId(db, request);
+    if (!limitWrite(ip)) throw new HttpError(429, 'RATE_LIMITED', '操作有点快，请稍后再试');
+    const body = await readJson(request);
+    return json(200, await game.claimTask(db, userId, body.id));
+  }
+
   if (route === 'POST /api/sync') {
     const body = await readJson(request, 64 * 1024);
     const bbox = parseBBoxValues(body);
@@ -328,8 +340,10 @@ async function handleRequest(request, env, url) {
       const token = bearerToken(request);
       if (token) {
         const found = await auth.findSessionUser(db, token);
-        if (found.user) out.user = await game.getMe(db, found.user.id);
-        else out.sessionInvalid = true;
+        if (found.user) {
+          out.user = await game.getMe(db, found.user.id);
+          out.tasks = await game.listTasks(db, found.user.id);
+        } else out.sessionInvalid = true;
       }
     }
     return json(200, out);

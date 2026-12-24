@@ -46,6 +46,42 @@ CREATE TABLE IF NOT EXISTS pixels (
 CREATE INDEX IF NOT EXISTS idx_pixels_chunk ON pixels(cx, cy);
 CREATE INDEX IF NOT EXISTS idx_pixels_owner ON pixels(owner_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+
+-- 任务系统：每个账号的累计统计（成就任务进度）
+CREATE TABLE IF NOT EXISTS user_stats (
+  user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  paint_total INTEGER NOT NULL DEFAULT 0,
+  placed INTEGER NOT NULL DEFAULT 0,
+  painted INTEGER NOT NULL DEFAULT 0,
+  taken INTEGER NOT NULL DEFAULT 0,
+  broke INTEGER NOT NULL DEFAULT 0,
+  shields_added INTEGER NOT NULL DEFAULT 0,
+  color_mask INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL DEFAULT 0
+);
+
+-- 任务系统：每日任务进度（day 为北京时间 YYYY-MM-DD）
+CREATE TABLE IF NOT EXISTS user_daily (
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  day TEXT NOT NULL,
+  paint INTEGER NOT NULL DEFAULT 0,
+  shields INTEGER NOT NULL DEFAULT 0,
+  taken INTEGER NOT NULL DEFAULT 0,
+  broke INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (user_id, day)
+);
+
+-- 任务系统：奖励领取记录（每日任务 day=当天日期；成就任务 day=''）
+CREATE TABLE IF NOT EXISTS task_claims (
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  task_id TEXT NOT NULL,
+  day TEXT NOT NULL DEFAULT '',
+  reward INTEGER NOT NULL DEFAULT 0,
+  claimed_at INTEGER NOT NULL,
+  PRIMARY KEY (user_id, task_id, day)
+);
+
+CREATE INDEX IF NOT EXISTS idx_task_claims_user ON task_claims(user_id);
 `;
 
 /**

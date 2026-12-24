@@ -77,7 +77,7 @@
     startPoints: 20,
     tempTtlMs: 0,
     regenIntervalMs: 15000,
-    pointCap: 100,
+    pointCap: 50000,
     paintCost: 1,
     shieldCost: 1,
     worldSize: 100000000,
@@ -94,7 +94,7 @@
     token: null,
     me: null,
     points: 0,
-    pointCap: 100,
+    pointCap: 50000,
     regenIntervalMs: 15000,
     nextPointInMs: null,
     nextPointAt: 0,
@@ -112,6 +112,7 @@
     hover: { inside: false, x: null, y: null },
     loadedOnce: false,
     apiFailures: 0,
+    tasks: null,
   };
 
   const canvas = $('canvas');
@@ -131,6 +132,9 @@
   let mePromise = null;
   let confirmResolver = null;
   let guestBusy = false;
+  let claimingTask = null;
+  let tasksLoading = false;
+  let tasksRefreshTimer = null;
   let drag = null;
   let drawScheduled = false;
 
@@ -646,6 +650,10 @@
     state.me = null;
     state.points = 0;
     state.nextPointInMs = null;
+    state.tasks = null;
+    claimingTask = null;
+    clearTimeout(tasksRefreshTimer);
+    closeTasks();
     try {
       localStorage.removeItem('pw_token');
     } catch {
@@ -656,7 +664,7 @@
   function applyUser(user) {
     state.me = user;
     state.points = typeof user.points === 'number' ? user.points : 0;
-    state.pointCap = typeof user.pointCap === 'number' ? user.pointCap : 100;
+    state.pointCap = typeof user.pointCap === 'number' ? user.pointCap : 50000;
     state.regenIntervalMs = typeof user.regenIntervalMs === 'number' ? user.regenIntervalMs : 15000;
     state.nextPointInMs = typeof user.nextPointInMs === 'number' ? user.nextPointInMs : null;
     state.nextPointAt = performance.now();
@@ -720,6 +728,7 @@
         applyUser(res.user);
         if (!prev || prev.id !== res.user.id || prev.username !== res.user.username) {
           renderAuthArea();
+          refreshTasks();
         } else {
           updatePointsUI();
         }
@@ -756,7 +765,10 @@
       const regular = state.me.isTemp === false;
       const pill = h(
         'div',
-        { class: 'points-pill', title: '积分会随时间自动恢复，可用来绘制像素与叠加护盾' },
+        {
+          class: 'points-pill',
+          title: `积分会随时间自动恢复（上限 ${formatInt(state.pointCap)}），可在任务栏领取任务奖励`,
+        },
         h('span', { class: 'coin', 'aria-hidden': 'true' }),
         h('div', { class: 'points-main' }, h('span', { class: 'points-label' }, '积分'), h('strong', { id: 'pointsValue' }, String(state.points))),
         h('span', { class: 'regen', id: 'regenText' }, '')
@@ -770,11 +782,24 @@
       );
       area.append(
         pill,
+        h(
+          'button',
+          {
+            class: 'btn btn-ghost task-btn',
+            type: 'button',
+            id: 'openTasksBtn',
+            title: '任务栏：完成任务领取积分奖励',
+            onclick: openTasks,
+          },
+          '任务',
+          h('span', { class: 'task-badge hidden', id: 'taskBadge' }, '0')
+        ),
         h('button', { class: 'btn btn-ghost help-btn', type: 'button', onclick: openHelp }, '玩法'),
         chip,
         h('button', { class: 'btn btn-ghost', type: 'button', onclick: logout }, '退出')
       );
       updatePointsUI();
+      updateTaskBadge();
     } else {
       area.append(
         h('button', { class: 'btn btn-ghost help-btn', type: 'button', onclick: openHelp }, '玩法'),
@@ -794,6 +819,7 @@
     applyUser(res.user);
     closeModal($('authModal'));
     renderAuthArea();
+    refreshTasks();
     updateInspector();
     requestDraw();
     toast(message, 'success', 3000);
@@ -923,11 +949,198 @@
     // 先清本地登录态并立即更新界面，注销请求在后台发出
     const req = api('/api/logout', { method: 'POST', body: {} }).catch(() => {});
     clearAuth();
+    closeTasks();
     renderAuthArea();
     updateInspector();
     requestDraw();
     toast(isTemp ? '已退出，可随时重新登录或临时体验' : '已退出登录，欢迎随时回来', 'info', 2200);
     void req;
+  }
+
+  // =========================================================================
+  // 任务栏
+  // =========================================================================
+
+  function taskClaimableCount() {
+    return state.tasks && typeof state.tasks.claimableCount === 'number' ? state.tasks.claimableCount : 0;
+  }
+
+  function updateTaskBadge() {
+    const badge = $('taskBadge');
+    if (!badge) return;
+    const n = taskClaimableCount();
+    badge.textContent = n > 99 ? '99+' : String(n);
+    badge.classList.toggle('hidden', n <= 0);
+  }
+
+  function applyTasks(res) {
+    if (!res || !Array.isArray(res.tasks)) return false;
+    state.tasks = res;
+    updateTaskBadge();
+    const drawer = $('taskDrawer');
+    if (drawer && !drawer.classList.contains('hidden')) renderTasks();
+    return true;
+  }
+
+  async function refreshTasks() {
+    if (!state.token) {
+      state.tasks = null;
+      updateTaskBadge();
+      const drawer = $('taskDrawer');
+      if (drawer && !drawer.classList.contains('hidden')) renderTasks();
+      return;
+    }
+    if (tasksLoading) return;
+    tasksLoading = true;
+    const tokenUsed = state.token;
+    try {
+      const res = await api('/api/tasks');
+      if (state.token !== tokenUsed) return;
+      applyTasks(res);
+    } catch (err) {
+      if (state.token !== tokenUsed) return;
+      if (err && err.status === 401) handleSessionLost(err);
+    } finally {
+      tasksLoading = false;
+    }
+  }
+
+  function scheduleTasksRefresh(delay = 900) {
+    if (!state.token) return;
+    clearTimeout(tasksRefreshTimer);
+    tasksRefreshTimer = setTimeout(() => {
+      refreshTasks();
+    }, delay);
+  }
+
+  function renderTaskItem(t) {
+    const pct = t.target > 0 ? Math.min(100, Math.round((t.progress / t.target) * 100)) : 100;
+    const cls =
+      'task-item' +
+      (t.claimable ? ' claimable' : '') +
+      (t.claimed ? ' claimed' : '') +
+      (t.progress >= t.target ? ' done' : '');
+    const busy = claimingTask === t.id;
+    let btn;
+    if (t.claimed) {
+      btn = h('button', { class: 'btn btn-small task-claim btn-ghost', type: 'button', disabled: true }, '已领取');
+    } else if (t.claimable) {
+      btn = h(
+        'button',
+        {
+          class: 'btn btn-small task-claim btn-primary',
+          type: 'button',
+          'data-task-claim': t.id,
+          disabled: busy || claimingTask !== null,
+          onclick: () => claimTask(t.id),
+        },
+        busy ? '领取中…' : '领取'
+      );
+    } else {
+      btn = h('button', { class: 'btn btn-small task-claim btn-ghost', type: 'button', disabled: true }, '进行中');
+    }
+    return h(
+      'div',
+      { class: cls, 'data-task-id': t.id },
+      h(
+        'div',
+        { class: 'task-main' },
+        h(
+          'div',
+          { class: 'task-top' },
+          h('span', { class: 'task-title' }, t.title),
+          h('span', { class: 'task-reward' }, '+' + t.reward + ' 积分')
+        ),
+        h('div', { class: 'task-desc' }, t.desc),
+        h(
+          'div',
+          { class: 'task-progress' },
+          h('div', { class: 'task-bar', role: 'presentation' }, h('span', { style: 'width:' + pct + '%' })),
+          h('span', { class: 'task-count' }, t.progress + '/' + t.target)
+        )
+      ),
+      btn
+    );
+  }
+
+  function renderTasks() {
+    const body = $('taskBody');
+    if (!body) return;
+    const summary = $('taskSummary');
+    if (!state.me) {
+      if (summary) summary.textContent = '登录后即可查看任务与奖励';
+      body.replaceChildren(h('div', { class: 'task-empty' }, '登录或临时体验后，完成每日任务与成就任务就能领取积分奖励。'));
+      return;
+    }
+    if (!state.tasks) {
+      if (summary) summary.textContent = '正在加载任务…';
+      body.replaceChildren(h('div', { class: 'task-empty' }, '正在加载任务…'));
+      return;
+    }
+    const tasks = state.tasks.tasks || [];
+    const daily = tasks.filter((t) => t.category === 'daily');
+    const once = tasks.filter((t) => t.category === 'once');
+    const claimable = tasks.filter((t) => t.claimable).length;
+    if (summary) {
+      summary.textContent =
+        claimable > 0
+          ? `有 ${claimable} 个奖励可以领取 · 每日任务 0 点（北京时间）重置`
+          : '完成每日任务与成就任务，领取积分奖励';
+    }
+    body.replaceChildren(
+      h('div', { class: 'task-section-title' }, '每日任务', h('span', null, '每日 0 点重置（北京时间）')),
+      ...daily.map(renderTaskItem),
+      h(
+        'div',
+        { class: 'task-section-title' },
+        '成就任务',
+        h('span', null, `已领取 ${once.filter((t) => t.claimed).length} / ${once.length}`)
+      ),
+      ...once.map(renderTaskItem)
+    );
+  }
+
+  function openTasks() {
+    if (!state.me) {
+      openAuth('login');
+      return;
+    }
+    const drawer = $('taskDrawer');
+    if (!drawer) return;
+    drawer.classList.remove('hidden');
+    renderTasks();
+    refreshTasks();
+  }
+
+  function closeTasks() {
+    const drawer = $('taskDrawer');
+    if (drawer) drawer.classList.add('hidden');
+  }
+
+  async function claimTask(id) {
+    if (!state.me || claimingTask) return;
+    claimingTask = id;
+    renderTasks();
+    try {
+      const res = await api('/api/tasks/claim', { method: 'POST', body: { id } });
+      if (res.list) applyTasks(res.list);
+      applyPointsFromResponse(res, 0);
+      const title = res.task ? res.task.title : '任务';
+      const msg = res.capped
+        ? `已领取「${title}」，积分达到上限，实际到账 ${res.gained} 积分`
+        : `已领取「${title}」+${res.gained} 积分`;
+      toast(msg, 'success', 2600);
+    } catch (err) {
+      if (err && err.status === 401) {
+        handleSessionLost(err);
+      } else {
+        toastError(err);
+        refreshTasks();
+      }
+    } finally {
+      claimingTask = null;
+      renderTasks();
+    }
   }
 
   // =========================================================================
@@ -997,7 +1210,8 @@
     const regenSec = Math.round(m.regenIntervalMs / 1000);
     const items = [
       `点右上角「登录 / 注册」可以注册 <b>正式账号</b>（昵称 + 密码），之后在任何设备都能用密码登录；也可以直接点「临时体验」一键创建<b>临时账号</b>（凭据只保存在当前浏览器）。两种账号都送 <b>${m.startPoints} 积分</b>，<b>永久有效、不会过期</b>。`,
-      `积分自动恢复：每 <b>${regenSec} 秒 +1</b>，最多储存 <b>${m.pointCap}</b> 积分。离线时间也会累积，直到上限。`,
+      `积分自动恢复：每 <b>${regenSec} 秒 +1</b>，持有上限 <b>${formatInt(m.pointCap)}</b> 积分。离线时间也会累积，直到上限。`,
+      `任务栏：点右上角「任务」打开任务栏，完成每日任务与成就任务即可领取积分奖励；每日任务按北京时间 0 点重置。`,
       `绘制 / 改色：点击任意像素消耗 <b>${m.paintCost} 积分</b>；如果目标颜色和当前一样，不扣分。`,
       `占领：覆盖别人<b>没有护盾</b>的像素后，这个像素就归你了。`,
       `护盾：给自己已有的像素加护盾，<b>${m.shieldCost} 积分 = 1 层</b>，可以无限叠加；给自己的像素改色时，护盾会保留。`,
@@ -1269,6 +1483,7 @@
     applyPixelToCache(res.pixel, res.chunkRev);
     applyPointsFromResponse(res, reservedCost);
     updateInspector();
+    scheduleTasksRefresh();
   }
 
   function enqueueAction(task) {
@@ -1593,7 +1808,10 @@
     document.addEventListener('keydown', (e) => {
       if (e.key !== 'Escape') return;
       const open = Array.from(document.querySelectorAll('.modal-backdrop:not(.hidden)')).pop();
-      if (!open) return;
+      if (!open) {
+        closeTasks();
+        return;
+      }
       if (open.id === 'confirmModal') resolveConfirm(false);
       else closeModal(open);
     });
@@ -1608,6 +1826,9 @@
     // 确认框
     $('confirmOk').addEventListener('click', () => resolveConfirm(true));
     $('confirmCancel').addEventListener('click', () => resolveConfirm(false));
+
+    // 任务栏
+    $('taskClose').addEventListener('click', closeTasks);
 
     // 坐标跳转
     $('jumpForm').addEventListener('submit', onJumpSubmit);
@@ -1695,6 +1916,7 @@
         toast('登录凭据已失效，请重新登录或临时体验', 'warn', 2600);
       } else if (res.user) {
         applyUser(res.user);
+        if (res.tasks) state.tasks = res.tasks;
       }
       applySyncPayload(res);
       if (res.truncated) {
@@ -1704,6 +1926,8 @@
       state.loadedOnce = true;
       markApiOk();
       renderAuthArea();
+      updateTaskBadge();
+      renderTasks();
       renderRules();
       updateCostLabels();
       updateZoomLabel();
@@ -1725,7 +1949,10 @@
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) return;
       scheduleRefresh(0);
-      if (state.token) refreshMe();
+      if (state.token) {
+        refreshMe();
+        refreshTasks();
+      }
     });
   }
 
