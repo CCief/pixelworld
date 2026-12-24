@@ -1,16 +1,21 @@
 {
   "name": "pixelworld",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
-  "description": "PixelWorld - 一亿 × 一亿的多人公共像素画布（零依赖 Node.js 后端 + 可部署到 GitHub Pages 的静态前端）",
+  "description": "PixelWorld - 一亿 × 一亿的多人公共像素画布（Cloudflare Pages + D1 云端后端，另含零依赖 Node.js 本地后端）",
   "main": "server/index.js",
   "scripts": {
     "start": "node --no-warnings server/index.js",
     "dev": "node --no-warnings --watch server/index.js",
-    "online": "node --no-warnings scripts/online.cjs",
-    "test": "node --no-warnings tests/smoke.mjs"
+    "test": "node --no-warnings tests/smoke.mjs",
+    "cf:dev": "wrangler pages dev",
+    "deploy": "wrangler pages deploy",
+    "seed": "node --no-warnings scripts/make-d1-seed.cjs"
   },
   "engines": {
     "node": ">=22.5.0"
+  },
+  "devDependencies": {
+    "wrangler": "^4.177.0"
   }
 }

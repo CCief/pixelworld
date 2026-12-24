@@ -5,3 +5,6 @@ node_modules/
 tests/.tmp/
 .local-tools/
 .workbuddy/
+.wrangler/
+cloudflare/seed.sql
+tests/.cf-test-state/

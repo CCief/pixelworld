@@ -8,21 +8,28 @@ import assert from 'node:assert/strict';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, '..');
-const dataDir = mkdtempSync(path.join(os.tmpdir(), 'pixelworld-test-'));
+// SMOKE_BASE=http://127.0.0.1:8788 可对已启动的服务（例如 wrangler pages dev 或线上 Pages）跑同一套测试，不再自己拉起 Node 后端
+const externalBase = (process.env.SMOKE_BASE || '').replace(/\/+$/, '');
+const dataDir = externalBase ? '' : mkdtempSync(path.join(os.tmpdir(), 'pixelworld-test-'));
 const port = 0;
 
-const child = spawn(process.execPath, ['--no-warnings', path.join(root, 'server', 'index.js')], {
-  env: { ...process.env, PORT: String(port), HOST: '127.0.0.1', DATA_DIR: dataDir },
-  stdio: ['ignore', 'pipe', 'pipe'],
-});
+const child = externalBase
+  ? null
+  : spawn(process.execPath, ['--no-warnings', path.join(root, 'server', 'index.js')], {
+      env: { ...process.env, PORT: String(port), HOST: '127.0.0.1', DATA_DIR: dataDir },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
 
-let base = '';
+let base = externalBase;
 let serverErr = '';
-child.stderr.on('data', (d) => {
-  serverErr += d.toString();
-});
+if (child) {
+  child.stderr.on('data', (d) => {
+    serverErr += d.toString();
+  });
+}
 
 function waitForServer() {
+  if (externalBase) return Promise.resolve();
   return new Promise((resolve, reject) => {
     let out = '';
     const timer = setTimeout(() => reject(new Error(`server start timeout\n${out}\n${serverErr}`)), 10000);
@@ -281,7 +288,7 @@ try {
   }
 
   // ---- temp accounts never expire (even if legacy expiry columns hold a past timestamp) ----
-  {
+  if (!externalBase) {
     const regD = await call('POST', '/api/register', { body: { username: `D_${suffix}` } });
     const tD = regD.data.token;
     const idD = regD.data.user.id;
@@ -315,7 +322,13 @@ try {
     ok('serves app.js', js.status === 200 && /javascript/.test(js.headers.get('content-type') || ''));
     ok('app.js calls only temp register endpoint', jsText.includes("'/api/register'") && !jsText.includes("'/api/login'") && !jsText.includes("'/api/guest'"));
     const traversal = await fetch(base + '/..%2f..%2fserver%2findex.js');
-    ok('blocks path traversal', traversal.status === 403 || traversal.status === 404, traversal.status);
+    const traversalText = await traversal.text();
+    // Cloudflare Pages 对未知路径会回退到 index.html（200）；关键是绝不能吐出后端源码
+    const traversalSafe =
+      traversal.status === 403 ||
+      traversal.status === 404 ||
+      (traversal.status === 200 && traversalText.includes('PIXEL WORLD') && !/createServer|node:sqlite|DatabaseSync/.test(traversalText));
+    ok('blocks path traversal', traversalSafe, traversal.status);
     const notFound = await call('GET', '/api/does-not-exist');
     ok('unknown API -> 404 JSON', notFound.status === 404 && notFound.data.error.code === 'NOT_FOUND', notFound.data);
   }
@@ -326,5 +339,5 @@ try {
   if (serverErr) console.error('--- server stderr ---\n' + serverErr);
   process.exitCode = 1;
 } finally {
-  child.kill();
+  if (child) child.kill();
 }

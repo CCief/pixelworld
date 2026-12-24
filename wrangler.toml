@@ -1,0 +1,10 @@
+name = "pixelworld-canvas"
+compatibility_date = "2026-12-01"
+pages_build_output_dir = "web"
+
+# 前端静态文件来自 web/，接口来自 functions/api/[[path]].js（Cloudflare Pages Functions）
+# 数据库：Cloudflare D1（SQLite 兼容）；database_id 在运行 `wrangler d1 create pixelworld-db` 后填入
+[[d1_databases]]
+binding = "DB"
+database_name = "pixelworld-db"
+database_id = "a080db71-cd70-4216-b1c6-03891cf5242b"
