@@ -50,7 +50,7 @@ function bearerToken(request) {
 async function requireUserId(db, request) {
   const result = await auth.findSessionUser(db, bearerToken(request));
   if (!result.user) {
-    throw new HttpError(401, result.error || 'UNAUTHORIZED', result.message || '请先临时注册');
+    throw new HttpError(401, result.error || 'UNAUTHORIZED', result.message || '请先登录');
   }
   return result.user.id;
 }
@@ -83,53 +83,16 @@ function createLimiter(capacity, refillPerSecond) {
   };
 }
 
-const limitRegister = createLimiter(60, 60 / 3600); // 注册（临时或正式）：每小时 60 个 / IP
-const limitWrite = createLimiter(90, 3); // 写下像素：突发 90 次，之后每秒 3 次 / IP
+const limitRegister = createLimiter(60, 60 / 3600); // 注册：每小时 60 个 / IP
+const limitWrite = createLimiter(240, 6); // 写操作（绘制/商店/任务）：突发 240 次，之后每秒 6 次 / IP
+const limitActivity = createLimiter(120, 2); // 活动上报：突发 120 次，之后每秒 2 次 / IP
 const limitLogin = createLimiter(20, 20 / 60); // 正式账号登录：突发 20 次，之后每 3 秒 1 次 / IP
 
 // ---------------------------------------------------------------------------
-// 临时账号
+// 账号（只保留正式账号：昵称 + 密码）
 // ---------------------------------------------------------------------------
 
 const USERNAME_RE = /^[A-Za-z0-9_\-\u4e00-\u9fa5]{2,16}$/;
-
-function generateTempUsername() {
-  const bytes = new Uint8Array(3);
-  crypto.getRandomValues(bytes);
-  let hex = '';
-  for (const b of bytes) hex += b.toString(16).padStart(2, '0');
-  return '游客' + hex.slice(0, 5);
-}
-
-async function createTempAccount(db, username) {
-  const now = Date.now();
-  const expiresAt = G.TEMP_TTL_MS > 0 ? now + G.TEMP_TTL_MS : 0;
-  const insert = db.prepare(
-    'INSERT INTO users(username, points, last_regen, created_at, expires_at) VALUES(?, ?, ?, ?, ?)'
-  );
-
-  if (username) {
-    try {
-      const info = await insert.bind(username, G.START_POINTS, now, now, expiresAt).run();
-      return { id: Number(info.meta.last_row_id), now };
-    } catch (err) {
-      if (/UNIQUE/i.test(String(err && err.message))) {
-        throw new HttpError(409, 'USERNAME_TAKEN', '这个昵称刚被别人用了，换一个或者留空随机生成吧');
-      }
-      throw err;
-    }
-  }
-
-  for (let attempt = 0; attempt < 10; attempt++) {
-    try {
-      const info = await insert.bind(generateTempUsername(), G.START_POINTS, now, now, expiresAt).run();
-      return { id: Number(info.meta.last_row_id), now };
-    } catch (err) {
-      if (!/UNIQUE/i.test(String(err && err.message))) throw err;
-    }
-  }
-  throw new HttpError(500, 'REGISTER_FAILED', '创建临时账号失败，请重试');
-}
 
 function validatePassword(password) {
   if (typeof password !== 'string' || password.length < 6) {
@@ -236,20 +199,7 @@ async function handleRequest(request, env, url) {
 
   if (route === 'GET /api/meta') return json(200, game.getMeta());
 
-  // 唯一入口：临时注册（可选昵称；无密码、无邮箱、无登录接口）
-  if (route === 'POST /api/register') {
-    const body = await readJson(request);
-    const username = typeof body.username === 'string' ? body.username.trim() : '';
-    if (username && !USERNAME_RE.test(username)) {
-      throw new HttpError(400, 'INVALID_USERNAME', '昵称需为 2~16 位中文、字母、数字、下划线或短横线');
-    }
-    if (!limitRegister(ip)) throw new HttpError(429, 'RATE_LIMITED', '注册太频繁，请稍后再试');
-    const created = await createTempAccount(db, username);
-    const session = await auth.createSession(db, created.id, created.now);
-    return json(201, { token: session.token, user: await game.getMe(db, created.id) });
-  }
-
-  // 正式账号：注册（昵称 + 密码，之后可在任意设备登录）
+  // 账号注册（昵称 + 密码，之后可在任意设备登录）；临时登录已移除
   if (route === 'POST /api/account/register') {
     const body = await readJson(request);
     const username = typeof body.username === 'string' ? body.username.trim() : '';
@@ -299,6 +249,43 @@ async function handleRequest(request, env, url) {
     if (!limitWrite(ip)) throw new HttpError(429, 'RATE_LIMITED', '操作有点快，请稍后再试');
     const body = await readJson(request);
     return json(200, await game.paintPixel(db, userId, body.x, body.y, body.color));
+  }
+
+  if (route === 'POST /api/line') {
+    const userId = await requireUserId(db, request);
+    if (!limitWrite(ip)) throw new HttpError(429, 'RATE_LIMITED', '操作有点快，请稍后再试');
+    const body = await readJson(request);
+    return json(200, await game.paintLine(db, userId, body.x1, body.y1, body.x2, body.y2, body.color));
+  }
+
+  if (route === 'POST /api/activity') {
+    const userId = await requireUserId(db, request);
+    if (!limitActivity(ip)) throw new HttpError(429, 'RATE_LIMITED', '操作有点快，请稍后再试');
+    const body = await readJson(request);
+    return json(
+      200,
+      await game.touchActivity(db, userId, {
+        online: body.online,
+        cx: body.cx,
+        cy: body.cy,
+        inspected: body.inspected,
+        paletteMask: body.paletteMask,
+      })
+    );
+  }
+
+  if (route === 'POST /api/shop/buy') {
+    const userId = await requireUserId(db, request);
+    if (!limitWrite(ip)) throw new HttpError(429, 'RATE_LIMITED', '操作有点快，请稍后再试');
+    const body = await readJson(request);
+    return json(200, await game.buyItem(db, userId, body.itemId));
+  }
+
+  if (route === 'POST /api/shop/use') {
+    const userId = await requireUserId(db, request);
+    if (!limitWrite(ip)) throw new HttpError(429, 'RATE_LIMITED', '操作有点快，请稍后再试');
+    const body = await readJson(request);
+    return json(200, await game.useItem(db, userId, body.itemId, body.x, body.y));
   }
 
   if (route === 'POST /api/protect') {

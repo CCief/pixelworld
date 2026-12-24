@@ -10,9 +10,7 @@ CREATE TABLE IF NOT EXISTS kv (
   v TEXT NOT NULL
 );
 
--- 账号：
---   password_hash IS NULL  → 临时账号（无密码，凭浏览器本地令牌自动登录）
---   password_hash 非 NULL  → 正式账号（昵称 + 密码，任意设备可登录）
+-- 账号：昵称 + 密码（正式账号，永久有效）
 CREATE TABLE IF NOT EXISTS users (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   username TEXT NOT NULL COLLATE NOCASE UNIQUE,
@@ -38,6 +36,8 @@ CREATE TABLE IF NOT EXISTS pixels (
   color INTEGER NOT NULL,
   owner_id INTEGER NOT NULL,
   shields INTEGER NOT NULL DEFAULT 0,
+  barrier INTEGER NOT NULL DEFAULT 0,
+  barrier_expires INTEGER NOT NULL DEFAULT 0,
   updated_at INTEGER NOT NULL,
   rev INTEGER NOT NULL,
   PRIMARY KEY (x, y)
@@ -47,7 +47,7 @@ CREATE INDEX IF NOT EXISTS idx_pixels_chunk ON pixels(cx, cy);
 CREATE INDEX IF NOT EXISTS idx_pixels_owner ON pixels(owner_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
 
--- 任务系统：每个账号的累计统计（成就任务进度）
+-- 任务系统：每个账号的累计统计
 CREATE TABLE IF NOT EXISTS user_stats (
   user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
   paint_total INTEGER NOT NULL DEFAULT 0,
@@ -57,10 +57,18 @@ CREATE TABLE IF NOT EXISTS user_stats (
   broke INTEGER NOT NULL DEFAULT 0,
   shields_added INTEGER NOT NULL DEFAULT 0,
   color_mask INTEGER NOT NULL DEFAULT 0,
+  checkin_total INTEGER NOT NULL DEFAULT 0,
+  max_streak INTEGER NOT NULL DEFAULT 0,
+  online_total INTEGER NOT NULL DEFAULT 0,
+  regions_total INTEGER NOT NULL DEFAULT 0,
+  claims_total INTEGER NOT NULL DEFAULT 0,
+  palette_mask INTEGER NOT NULL DEFAULT 0,
+  checkin_streak INTEGER NOT NULL DEFAULT 0,
+  last_checkin_day TEXT NOT NULL DEFAULT '',
   updated_at INTEGER NOT NULL DEFAULT 0
 );
 
--- 任务系统：每日任务进度（day 为北京时间 YYYY-MM-DD）
+-- 任务系统：每日进度（day 为北京时间 YYYY-MM-DD）
 CREATE TABLE IF NOT EXISTS user_daily (
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   day TEXT NOT NULL,
@@ -68,6 +76,10 @@ CREATE TABLE IF NOT EXISTS user_daily (
   shields INTEGER NOT NULL DEFAULT 0,
   taken INTEGER NOT NULL DEFAULT 0,
   broke INTEGER NOT NULL DEFAULT 0,
+  online INTEGER NOT NULL DEFAULT 0,
+  regions INTEGER NOT NULL DEFAULT 0,
+  inspected INTEGER NOT NULL DEFAULT 0,
+  palette_mask INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (user_id, day)
 );
 
@@ -82,43 +94,62 @@ CREATE TABLE IF NOT EXISTS task_claims (
 );
 
 CREATE INDEX IF NOT EXISTS idx_task_claims_user ON task_claims(user_id);
+
+-- 探索过的区域（每 1000×1000 世界坐标为一格，每个账号只记一次）
+CREATE TABLE IF NOT EXISTS user_regions (
+  user_id INTEGER NOT NULL,
+  region TEXT NOT NULL,
+  day TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (user_id, region)
+);
+
+-- 商店背包：可叠加道具记数量，一次性道具（线画笔）记 1
+CREATE TABLE IF NOT EXISTS inventory (
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  item_id TEXT NOT NULL,
+  qty INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (user_id, item_id)
+);
 `;
 
-/**
- * 旧版本（正式账号 + 密码）的数据库结构升级：
- * 如果 users 表还是旧结构且里面没有数据，自动删除旧表并按新结构重建；
- * 如果旧表里已有数据，宁可报错也不擅自迁移，避免丢数据。
- */
-function upgradeLegacySchema(db) {
-  const cols = db.prepare('PRAGMA table_info(users)').all().map((r) => r.name);
-  if (!cols.length) return;
-  // 最早的版本是「正式账号 + 密码 + is_guest」结构（带 is_guest 列，且没有积分恢复字段）
-  const legacy = cols.includes('is_guest') || !cols.includes('expires_at') || !cols.includes('username');
-  if (!legacy) return;
-  const count = Number(db.prepare('SELECT COUNT(*) AS n FROM users').get().n);
-  if (count === 0) {
-    db.exec('DROP TABLE IF EXISTS sessions; DROP TABLE IF EXISTS users;');
-    return;
-  }
-  throw new Error(
-    '检测到旧版数据库结构（含 is_guest 字段）。新版只支持临时账号 / 正式账号，请先备份并删除 data/pixelworld.db* 文件后重启。'
-  );
+function tableColumns(db, table) {
+  return db.prepare(`PRAGMA table_info(${table})`).all().map((r) => r.name);
 }
 
-/**
- * 给旧于 v1.1 的库补上新加的列（v1.0 只有临时账号，没有 password_hash）。
- * 已有的临时账号保持 password_hash = NULL，继续按临时账号工作。
- */
+/** 旧库升级：缺的列补上（默认值与原表一致），旧数据保留 */
 function ensureColumns(db) {
-  const cols = db.prepare('PRAGMA table_info(users)').all().map((r) => r.name);
-  if (cols.length && !cols.includes('password_hash')) {
-    db.exec('ALTER TABLE users ADD COLUMN password_hash TEXT');
+  const wanted = [
+    ['users', 'password_hash', 'TEXT'],
+    ['pixels', 'barrier', 'INTEGER NOT NULL DEFAULT 0'],
+    ['pixels', 'barrier_expires', 'INTEGER NOT NULL DEFAULT 0'],
+    ['user_stats', 'checkin_total', 'INTEGER NOT NULL DEFAULT 0'],
+    ['user_stats', 'max_streak', 'INTEGER NOT NULL DEFAULT 0'],
+    ['user_stats', 'online_total', 'INTEGER NOT NULL DEFAULT 0'],
+    ['user_stats', 'regions_total', 'INTEGER NOT NULL DEFAULT 0'],
+    ['user_stats', 'claims_total', 'INTEGER NOT NULL DEFAULT 0'],
+    ['user_stats', 'palette_mask', 'INTEGER NOT NULL DEFAULT 0'],
+    ['user_stats', 'checkin_streak', 'INTEGER NOT NULL DEFAULT 0'],
+    ['user_stats', 'last_checkin_day', "TEXT NOT NULL DEFAULT ''"],
+    ['user_daily', 'online', 'INTEGER NOT NULL DEFAULT 0'],
+    ['user_daily', 'regions', 'INTEGER NOT NULL DEFAULT 0'],
+    ['user_daily', 'inspected', 'INTEGER NOT NULL DEFAULT 0'],
+    ['user_daily', 'palette_mask', 'INTEGER NOT NULL DEFAULT 0'],
+  ];
+  const cache = new Map();
+  for (const [table, col, ddl] of wanted) {
+    if (!cache.has(table)) cache.set(table, new Set(tableColumns(db, table)));
+    const cols = cache.get(table);
+    if (cols.size && !cols.has(col)) {
+      db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${ddl}`);
+      cols.add(col);
+    }
   }
 }
 
 /**
  * 打开（或创建）SQLite 数据库。Node >= 22.5 自带 node:sqlite，无需 npm 依赖。
- * 所有数据（账号、积分、像素、护盾、令牌）都保存在本机这个文件里。
  */
 function openDb(file) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -127,10 +158,9 @@ function openDb(file) {
   db.exec('PRAGMA synchronous = NORMAL');
   db.exec('PRAGMA foreign_keys = ON');
   db.exec('PRAGMA busy_timeout = 5000');
-  upgradeLegacySchema(db);
   db.exec(SCHEMA);
   ensureColumns(db);
-  // 账号现已永久有效：把旧库里遗留的到期时间统一归零（0 = 永不过期），保留原有账号与像素数据
+  // 账号现已永久有效：把旧库里遗留的到期时间统一归零（0 = 永不过期）
   db.exec('UPDATE users SET expires_at = 0 WHERE expires_at <> 0; UPDATE sessions SET expires_at = 0 WHERE expires_at <> 0;');
   db.prepare("INSERT OR IGNORE INTO kv(k, v) VALUES('rev', '0')").run();
   return db;

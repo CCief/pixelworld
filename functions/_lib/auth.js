@@ -1,6 +1,5 @@
-// 账号与会话令牌
-//   - 临时账号：没有密码，凭浏览器本地保存的令牌自动登录
-//   - 正式账号：昵称 + 密码（PBKDF2-SHA256 加盐哈希），可在任意设备用密码重新登录
+// 账号与会话令牌（只保留正式账号：昵称 + 密码）
+// 密码用 PBKDF2-SHA256 加盐哈希存在 users.password_hash；可在任意设备用密码重新登录。
 // 只把令牌的 SHA-256 存进 D1，明文只在注册/登录响应里出现一次。
 
 const encoder = new TextEncoder();
@@ -9,7 +8,7 @@ const encoder = new TextEncoder();
 const PBKDF2_ITERATIONS = 30000;
 const PBKDF2_KEYLEN = 32;
 
-// 一个真实结构的假哈希：当昵称不存在或不是正式账号时也跑一次同样耗时的校验，避免时序泄露账号是否存在
+// 一个真实结构的假哈希：当昵称不存在时也跑一次同样耗时的校验，避免时序泄露账号是否存在
 const DUMMY_PASSWORD_HASH =
   'pbkdf2$30000$RJwjaRpXUik0brRVpi6uwA==$Grf7WTWE6/rY3qN30fParX8uRtj7w1Z5Pb3ZsWaoXnI=';
 
@@ -67,7 +66,7 @@ export async function verifyPassword(password, stored) {
   return diff === 0;
 }
 
-/** 对不存在的账号 / 临时账号做一次等价耗时的校验，结果恒为 false */
+/** 对不存在的账号做一次等价耗时的校验，结果恒为 false */
 export async function dummyVerify(password) {
   await verifyPassword(password, DUMMY_PASSWORD_HASH);
   return false;
@@ -83,7 +82,7 @@ function randomToken(bytes = 32) {
 
 export async function createSession(db, userId, now = Date.now()) {
   const token = randomToken(32);
-  // expires_at 固定写 0：临时账号永久有效，不过期
+  // expires_at 固定写 0：登录凭据永久有效，不过期
   await db
     .prepare('INSERT INTO sessions(token_hash, user_id, created_at, expires_at) VALUES(?, ?, ?, 0)')
     .bind(await hashToken(token), userId, now)
@@ -92,24 +91,24 @@ export async function createSession(db, userId, now = Date.now()) {
 }
 
 /**
+ * 只认有密码的正式账号；旧版本遗留的临时账号（password_hash 为空）会话一律失效。
  * @returns {Promise<{ user?: object, error?: string, message?: string }>}
  */
 export async function findSessionUser(db, token) {
   if (!token || typeof token !== 'string' || token.length > 200) {
-    return { error: 'UNAUTHORIZED', message: '请先登录或点「临时体验」' };
+    return { error: 'UNAUTHORIZED', message: '请先登录' };
   }
   const key = await hashToken(token);
   const row = await db
     .prepare(
-      `SELECT u.id, u.username, u.points, u.last_regen, u.created_at, u.expires_at,
-              (u.password_hash IS NOT NULL) AS has_password
+      `SELECT u.id, u.username, u.points, u.last_regen, u.created_at, u.expires_at
        FROM sessions s JOIN users u ON u.id = s.user_id
-       WHERE s.token_hash = ?`
+       WHERE s.token_hash = ? AND u.password_hash IS NOT NULL`
     )
     .bind(key)
     .first();
-  if (!row) return { error: 'UNAUTHORIZED', message: '登录凭据无效，请重新登录或临时体验' };
-  // 账号与登录凭据永久有效：不检查 expires_at
+  if (!row) return { error: 'UNAUTHORIZED', message: '登录已失效，请重新登录' };
+  // 登录凭据永久有效：不检查 expires_at
   return { user: row };
 }
 

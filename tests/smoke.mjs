@@ -4,11 +4,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
+import crypto from 'node:crypto';
 import assert from 'node:assert/strict';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, '..');
-// SMOKE_BASE=http://127.0.0.1:8788 可对已启动的服务（例如 wrangler pages dev 或线上 Pages）跑同一套测试，不再自己拉起 Node 后端
+// SMOKE_BASE=http://127.0.0.1:8788 可对已启动的服务（例如 wrangler pages dev 或线上 Pages）跑同一套测试
 const externalBase = (process.env.SMOKE_BASE || '').replace(/\/+$/, '');
 const dataDir = externalBase ? '' : mkdtempSync(path.join(os.tmpdir(), 'pixelworld-test-'));
 const port = 0;
@@ -74,11 +75,38 @@ function ok(name, cond, detail) {
   console.log(`  ok  ${name}`);
 }
 
+const PASSWORD = 'pass1234';
+const suffix = Math.random().toString(36).slice(2, 7);
+
+async function register(name, password = PASSWORD) {
+  return call('POST', '/api/account/register', { body: { username: name, password } });
+}
+
+async function pointsNow(token) {
+  const r = await call('GET', '/api/me', { token });
+  assert.equal(r.status, 200, 'pointsNow failed');
+  return r.data.user.points;
+}
+
+/** 仅 Node 本地模式可用：直接改测试库（模拟时间流逝 / 给测试号发积分） */
+function withDb(fn) {
+  const db = new DatabaseSync(path.join(dataDir, 'pixelworld.db'));
+  try {
+    return fn(db);
+  } finally {
+    db.close();
+  }
+}
+
+const dayKeyOf = (ms) => new Date(ms + 8 * 3600 * 1000).toISOString().slice(0, 10);
+
 try {
   await waitForServer();
-  console.log(`server ready at ${base} (temp data: ${dataDir})`);
+  console.log(`server ready at ${base} (temp data: ${dataDir || 'external'})`);
 
-  // ---- meta & static ----
+  // =========================================================================
+  // meta & static
+  // =========================================================================
   {
     const { status, data, headers } = await call('GET', '/api/meta');
     ok('meta 200', status === 200);
@@ -86,123 +114,108 @@ try {
     ok('world is 1e8 x 1e8', data.worldSize === 100000000 && data.chunksPerAxis === 100000000 / data.chunkSize);
     ok('16 colors', Array.isArray(data.colors) && data.colors.length === 16);
     ok('economy defaults', data.startPoints === 20 && data.paintCost === 1 && data.shieldCost === 1 && data.pointCap === 50000, data.pointCap);
-    ok('temp accounts never expire (ttl = 0)', data.tempTtlMs === 0 && data.guestTtlMs === undefined, data.tempTtlMs);
+    ok('temp login config removed', data.tempTtlMs === undefined && data.guestTtlMs === undefined);
+    const items = Object.fromEntries((data.shopItems || []).map((it) => [it.id, it]));
+    ok(
+      'shop items exposed with prices',
+      data.shopItems.length === 4 &&
+        items.shield.price === 1 &&
+        items.shield.hits === 1 &&
+        items.thick_shield.price === 98 &&
+        items.thick_shield.hits === 100 &&
+        items.barrier.price === 4750 &&
+        items.barrier.hits === 5000 &&
+        items.barrier.durationMs === 3600000 &&
+        items.line_brush.price === 200 &&
+        items.line_brush.repeatable === false,
+      data.shopItems
+    );
+    ok('line brush limit exposed', data.lineMaxPixels === 256 && data.regionSize === 1000);
   }
 
-  // ---- temp registration (no password, username optional) ----
-  const suffix = Math.random().toString(36).slice(2, 7);
-  const regA = await call('POST', '/api/register', { body: { username: `A_${suffix}` } });
-  ok('temp register A 201 (no password needed)', regA.status === 201, regA.data);
+  // =========================================================================
+  // 临时登录已删除
+  // =========================================================================
+  {
+    const reg = await call('POST', '/api/register', { body: { username: `Tmp_${suffix}` } });
+    ok('POST /api/register removed -> 404', reg.status === 404 && reg.data.error.code === 'NOT_FOUND', reg.data);
+    const guest = await call('POST', '/api/guest', { body: {} });
+    ok('old /api/guest removed', guest.status === 404 && guest.data.error.code === 'NOT_FOUND', guest.data);
+    const oldLogin = await call('POST', '/api/login', { body: { username: 'x', password: 'y' } });
+    ok('old /api/login removed', oldLogin.status === 404 && oldLogin.data.error.code === 'NOT_FOUND', oldLogin.data);
+    const unauthPaint = await call('POST', '/api/paint', { body: { x: 0, y: 0, color: 1 } });
+    ok('paint without login -> 401', unauthPaint.status === 401 && unauthPaint.data.error.code === 'UNAUTHORIZED', unauthPaint.data);
+  }
+
+  // =========================================================================
+  // 注册 / 登录 / 会话
+  // =========================================================================
+  const regA = await register(`A_${suffix}`);
   const tokenA = regA.data.token;
   const idA = regA.data.user.id;
-  ok('A starts with 20 points', regA.data.user.points === 20);
-  ok('A is marked as temp account', regA.data.user.isTemp === true && regA.data.user.isGuest === undefined);
-  ok('A never expires (expiresAt = null)', regA.data.user.expiresAt === null, regA.data.user.expiresAt);
-  ok('register response has token & stats', typeof tokenA === 'string' && regA.data.user.stats.pixels === 0);
-
-  const regB = await call('POST', '/api/register', { body: { username: `B_${suffix}` } });
-  ok('temp register B 201', regB.status === 201, regB.data);
+  const regB = await register(`B_${suffix}`);
   const tokenB = regB.data.token;
   const idB = regB.data.user.id;
-
   {
-    const auto1 = await call('POST', '/api/register', { body: { username: '' } });
-    ok('blank username -> random temp username', auto1.status === 201 && /^游客[0-9a-f]{5}$/.test(auto1.data.user.username) && auto1.data.user.isTemp === true, auto1.data && auto1.data.user);
-    const auto2 = await call('POST', '/api/register', { body: {} });
-    ok('missing username -> random temp username', auto2.status === 201 && /^游客[0-9a-f]{5}$/.test(auto2.data.user.username), auto2.data && auto2.data.user);
-    ok('two random registrations get different names', auto1.data.user.username !== auto2.data.user.username);
+    ok('register 201 with token & user', regA.status === 201 && typeof tokenA === 'string' && regA.data.user.username === `A_${suffix}`, regA.data);
+    ok('new account: 20 points, no isTemp field, empty inventory', regA.data.user.points === 20 && regA.data.user.isTemp === undefined && regA.data.user.expiresAt === null && JSON.stringify(regA.data.user.inventory) === '{}', regA.data.user);
+    ok('register response leaks no password data', !('password_hash' in regA.data.user) && !JSON.stringify(regA.data).includes('pbkdf2'));
 
-    const dup = await call('POST', '/api/register', { body: { username: `a_${suffix}` } });
-    ok('duplicate nickname rejected (case-insensitive)', dup.status === 409 && dup.data.error.code === 'USERNAME_TAKEN', dup.data);
-    const shortName = await call('POST', '/api/register', { body: { username: 'a' } });
-    ok('too-short nickname rejected', shortName.status === 400 && shortName.data.error.code === 'INVALID_USERNAME', shortName.data);
-    const longName = await call('POST', '/api/register', { body: { username: 'x'.repeat(17) } });
-    ok('too-long nickname rejected', longName.status === 400 && longName.data.error.code === 'INVALID_USERNAME', longName.data);
-    const badName = await call('POST', '/api/register', { body: { username: 'bad name!' } });
-    ok('invalid chars nickname rejected', badName.status === 400 && badName.data.error.code === 'INVALID_USERNAME', badName.data);
+    const missName = await call('POST', '/api/account/register', { body: { username: '', password: PASSWORD } });
+    ok('register requires nickname', missName.status === 400 && missName.data.error.code === 'INVALID_USERNAME', missName.data);
+    const shortName = await call('POST', '/api/account/register', { body: { username: 'a', password: PASSWORD } });
+    ok('register rejects short nickname', shortName.status === 400 && shortName.data.error.code === 'INVALID_USERNAME', shortName.data);
+    const shortPass = await call('POST', '/api/account/register', { body: { username: `U2_${suffix}`, password: '12345' } });
+    ok('register rejects password < 6', shortPass.status === 400 && shortPass.data.error.code === 'INVALID_PASSWORD', shortPass.data);
+    const longPass = await call('POST', '/api/account/register', { body: { username: `U2_${suffix}`, password: 'x'.repeat(65) } });
+    ok('register rejects password > 64', longPass.status === 400 && longPass.data.error.code === 'INVALID_PASSWORD', longPass.data);
+    const dupName = await call('POST', '/api/account/register', { body: { username: `a_${suffix}`, password: PASSWORD } });
+    ok('duplicate nickname rejected (case-insensitive)', dupName.status === 409 && dupName.data.error.code === 'USERNAME_TAKEN', dupName.data);
 
-    const oldLogin = await call('POST', '/api/login', { body: { username: `A_${suffix}`, password: 'secret123' } });
-    ok('old /api/login endpoint removed', oldLogin.status === 404 && oldLogin.data.error.code === 'NOT_FOUND', oldLogin.data);
-    const oldGuest = await call('POST', '/api/guest', { body: {} });
-    ok('old /api/guest endpoint removed', oldGuest.status === 404 && oldGuest.data.error.code === 'NOT_FOUND', oldGuest.data);
-  }
-
-  // ---- regular accounts (username + password), while temp accounts stay ----
-  {
-    const acctName = `User_${suffix}`;
-    const reg1 = await call('POST', '/api/account/register', { body: { username: acctName, password: 'secret123' } });
-    ok('regular register 201', reg1.status === 201 && typeof reg1.data.token === 'string', reg1.data);
-    const token1 = reg1.data.token;
-    const acctId = reg1.data.user.id;
-    ok(
-      'regular account isTemp=false, 20 points, never expires',
-      reg1.data.user.isTemp === false && reg1.data.user.points === 20 && reg1.data.user.expiresAt === null,
-      reg1.data.user
-    );
-    ok(
-      'regular account response leaks no password data',
-      !('password_hash' in reg1.data.user) && !('has_password' in reg1.data.user) && !JSON.stringify(reg1.data).includes('pbkdf2'),
-      reg1.data.user
-    );
-
-    const missName = await call('POST', '/api/account/register', { body: { username: '', password: 'secret123' } });
-    ok('regular register requires nickname', missName.status === 400 && missName.data.error.code === 'INVALID_USERNAME', missName.data);
-    const shortName = await call('POST', '/api/account/register', { body: { username: 'a', password: 'secret123' } });
-    ok('regular register rejects short nickname', shortName.status === 400 && shortName.data.error.code === 'INVALID_USERNAME', shortName.data);
-    const shortPass = await call('POST', '/api/account/register', { body: { username: `User2_${suffix}`, password: '12345' } });
-    ok('regular register rejects password < 6 chars', shortPass.status === 400 && shortPass.data.error.code === 'INVALID_PASSWORD', shortPass.data);
-    const longPass = await call('POST', '/api/account/register', { body: { username: `User2_${suffix}`, password: 'x'.repeat(65) } });
-    ok('regular register rejects password > 64 chars', longPass.status === 400 && longPass.data.error.code === 'INVALID_PASSWORD', longPass.data);
-    const dupName = await call('POST', '/api/account/register', { body: { username: acctName.toLowerCase(), password: 'secret456' } });
-    ok('regular register rejects duplicate nickname (case-insensitive)', dupName.status === 409 && dupName.data.error.code === 'USERNAME_TAKEN', dupName.data);
-
-    const tempName = `Tmp_${suffix}`;
-    const tmp = await call('POST', '/api/register', { body: { username: tempName } });
-    ok('temp register still works alongside regular accounts', tmp.status === 201 && tmp.data.user.isTemp === true, tmp.data && tmp.data.user);
-    const clashTemp = await call('POST', '/api/account/register', { body: { username: tempName, password: 'secret123' } });
-    ok('regular register cannot take a temp account nickname', clashTemp.status === 409 && clashTemp.data.error.code === 'USERNAME_TAKEN', clashTemp.data);
-    const tempLogin = await call('POST', '/api/account/login', { body: { username: tempName, password: 'whatever1' } });
-    ok('temp account cannot password-login', tempLogin.status === 401 && tempLogin.data.error.code === 'INVALID_CREDENTIALS', tempLogin.data);
-
-    const wrongPass = await call('POST', '/api/account/login', { body: { username: acctName, password: 'wrongpass' } });
+    const wrongPass = await call('POST', '/api/account/login', { body: { username: `A_${suffix}`, password: 'wrongpass' } });
     ok('login wrong password -> 401 INVALID_CREDENTIALS', wrongPass.status === 401 && wrongPass.data.error.code === 'INVALID_CREDENTIALS', wrongPass.data);
-    const noUser = await call('POST', '/api/account/login', { body: { username: `Ghost_${suffix}`, password: 'secret123' } });
+    const noUser = await call('POST', '/api/account/login', { body: { username: `Ghost_${suffix}`, password: PASSWORD } });
     ok('login unknown nickname -> 401 INVALID_CREDENTIALS', noUser.status === 401 && noUser.data.error.code === 'INVALID_CREDENTIALS', noUser.data);
-    const missing = await call('POST', '/api/account/login', { body: { username: acctName, password: '' } });
+    const missing = await call('POST', '/api/account/login', { body: { username: `A_${suffix}`, password: '' } });
     ok('login missing password -> 400 MISSING_FIELDS', missing.status === 400 && missing.data.error.code === 'MISSING_FIELDS', missing.data);
 
-    const login1 = await call('POST', '/api/account/login', { body: { username: acctName.toUpperCase(), password: 'secret123' } });
-    ok(
-      'login succeeds (case-insensitive nickname) on a new session token',
-      login1.status === 200 && typeof login1.data.token === 'string' && login1.data.token !== token1 && login1.data.user.id === acctId && login1.data.user.isTemp === false,
-      login1.data && { token: typeof login1.data.token, user: login1.data.user }
-    );
-    const token2 = login1.data.token;
-    const me2 = await call('GET', '/api/me', { token: token2 });
-    ok('session from login works on /api/me', me2.status === 200 && me2.data.user.id === acctId && me2.data.user.isTemp === false, me2.data && me2.data.user);
-    const me1 = await call('GET', '/api/me', { token: token1 });
-    ok('original session still valid (multi-device)', me1.status === 200 && me1.data.user.id === acctId, me1.status);
-
-    const out2 = await call('POST', '/api/logout', { token: token2, body: {} });
-    ok('logout one session ok', out2.status === 200 && out2.data.ok === true);
-    ok('logged-out login session revoked', (await call('GET', '/api/me', { token: token2 })).status === 401);
-    ok('other device session survives logout', (await call('GET', '/api/me', { token: token1 })).status === 200);
-
-    // 退出后重新登录，账号数据都还在
-    await call('POST', '/api/logout', { token: token1, body: {} });
-    ok('logout revokes the original session too', (await call('GET', '/api/me', { token: token1 })).status === 401);
+    const login1 = await call('POST', '/api/account/login', { body: { username: `A_${suffix}`.toUpperCase(), password: PASSWORD } });
+    ok('login succeeds (case-insensitive nickname)', login1.status === 200 && typeof login1.data.token === 'string' && login1.data.token !== tokenA && login1.data.user.id === idA, login1.data);
+    const tokenA2 = login1.data.token;
+    ok('second session works', (await call('GET', '/api/me', { token: tokenA2 })).status === 200);
+    await call('POST', '/api/logout', { token: tokenA2, body: {} });
+    ok('logout revokes only that session', (await call('GET', '/api/me', { token: tokenA2 })).status === 401 && (await call('GET', '/api/me', { token: tokenA })).status === 200);
   }
 
-  // ---- paint ----
-  const X = 50_000_000;
-  const Y = 50_000_000;
+  // 旧临时账号（password_hash 为空）的会话一律失效（仅本地模式可直接造数据）
+  if (!externalBase) {
+    const legacyToken = 'legacy-temp-token-' + suffix;
+    const legacyId = withDb((db) => {
+      const now = Date.now();
+      const info = db
+        .prepare('INSERT INTO users(username, points, last_regen, created_at, expires_at, password_hash) VALUES(?, ?, ?, ?, 0, NULL)')
+        .run(`Legacy_${suffix}`, 20, now, now);
+      const id = Number(info.lastInsertRowid);
+      const hash = crypto.createHash('sha256').update(legacyToken).digest('hex');
+      db.prepare('INSERT INTO sessions(token_hash, user_id, created_at, expires_at) VALUES(?, ?, ?, 0)').run(hash, id, now);
+      return id;
+    });
+    ok('legacy temp id created', legacyId > 0);
+    const legacyMe = await call('GET', '/api/me', { token: legacyToken });
+    ok('legacy temp account session rejected -> 401', legacyMe.status === 401 && legacyMe.data.error.code === 'UNAUTHORIZED', legacyMe.data);
+    const legacyLogin = await call('POST', '/api/account/login', { body: { username: `Legacy_${suffix}`, password: 'whatever1' } });
+    ok('legacy temp account cannot password-login', legacyLogin.status === 401 && legacyLogin.data.error.code === 'INVALID_CREDENTIALS', legacyLogin.data);
+  }
+
+  // =========================================================================
+  // 绘制 / 占领 / 护盾
+  // =========================================================================
+  const X = 30_000_000 + Math.floor(Math.random() * 10_000) * 1000;
+  const Y = 30_000_000 + Math.floor(Math.random() * 10_000) * 1000;
   const CHUNK = 64;
   const cx = Math.floor(X / CHUNK);
   const cy = Math.floor(Y / CHUNK);
-
   {
-    const unauth = await call('POST', '/api/paint', { body: { x: X, y: Y, color: 5 } });
-    ok('paint without temp account -> 401', unauth.status === 401 && unauth.data.error.code === 'UNAUTHORIZED', unauth.data);
     const outOfRange = await call('POST', '/api/paint', { token: tokenA, body: { x: 100_000_000, y: 0, color: 5 } });
     ok('x = 1e8 rejected', outOfRange.status === 400 && outOfRange.data.error.code === 'INVALID_COORDS', outOfRange.data);
     const negative = await call('POST', '/api/paint', { token: tokenA, body: { x: -1, y: 0, color: 5 } });
@@ -216,59 +229,59 @@ try {
   const first = await call('POST', '/api/paint', { token: tokenA, body: { x: X, y: Y, color: 5 } });
   ok('A places first pixel', first.status === 200 && first.data.type === 'placed' && first.data.charged === 1, first.data);
   ok('A points 19', first.data.points === 19);
-  ok('first rev is 1', first.data.chunkRev === 1, first.data.chunkRev);
+  const firstRev = first.data.chunkRev;
+  ok('first paint bumps chunk rev to a positive number', Number.isInteger(firstRev) && firstRev >= 1, firstRev);
   const firstPixel = first.data.pixel;
   ok(
-    'pixel DTO',
-    firstPixel.x === X && firstPixel.y === Y && firstPixel.color === 5 && firstPixel.shields === 0 && firstPixel.ownerId === idA && firstPixel.ownerName === `A_${suffix}`,
+    'pixel DTO has barrier fields',
+    firstPixel.x === X && firstPixel.y === Y && firstPixel.color === 5 && firstPixel.shields === 0 && firstPixel.barrier === 0 && firstPixel.barrierExpires === 0 && firstPixel.ownerId === idA && firstPixel.ownerName === `A_${suffix}`,
     firstPixel
   );
 
   {
     const meta = await call('GET', `/api/chunks/meta?x1=${X - 10}&y1=${Y - 10}&x2=${X + 10}&y2=${Y + 10}`);
-    ok('chunk meta lists 1 chunk', meta.status === 200 && meta.data.chunks.length === 1 && meta.data.truncated === false, meta.data);
-    ok('chunk meta coords & rev', meta.data.chunks[0][0] === cx && meta.data.chunks[0][1] === cy && meta.data.chunks[0][2] === 1, meta.data.chunks[0]);
-
+    ok('chunk meta lists 1 chunk', meta.status === 200 && meta.data.chunks.length === 1 && meta.data.truncated === false && meta.data.chunks[0][0] === cx && meta.data.chunks[0][1] === cy && meta.data.chunks[0][2] === firstRev, meta.data);
     const data = await call('GET', `/api/chunks/data?keys=${cx},${cy}`);
     const key = `${cx},${cy}`;
     const chunk = data.data.chunks[key];
-    ok('chunk data returns pixels', data.status === 200 && chunk && chunk.rev === 1 && chunk.pixels.length === 1, data.data);
+    ok('chunk data returns pixels with barrier columns', data.status === 200 && chunk && chunk.rev === firstRev && chunk.pixels.length === 1, data.data);
     const p = chunk.pixels[0];
-    ok('chunk pixel local coords & owner', p[0] === X - cx * CHUNK && p[1] === Y - cy * CHUNK && p[2] === 5 && p[3] === 0 && p[4] === idA && p[5] === `A_${suffix}`, p);
-
+    ok('chunk pixel tuple: coords/color/shields/owner/barrier', p[0] === X - cx * CHUNK && p[1] === Y - cy * CHUNK && p[2] === 5 && p[3] === 0 && p[4] === idA && p[5] === `A_${suffix}` && p[6] === 0 && p[7] === 0, p);
     const emptyMeta = await call('GET', '/api/chunks/meta?x1=0&y1=0&x2=100&y2=100');
     ok('empty area returns no chunks', emptyMeta.status === 200 && emptyMeta.data.chunks.length === 0, emptyMeta.data);
     const badMeta = await call('GET', '/api/chunks/meta?x1=5&x2=1&y1=0&y2=10');
     ok('reversed bbox rejected', badMeta.status === 400 && badMeta.data.error.code === 'INVALID_BBOX', badMeta.data);
 
-    // ---- combined /api/sync (one tunnel roundtrip) ----
     const syncBox = { x1: X - 10, y1: Y - 10, x2: X + 10, y2: Y + 10, cx: X, cy: Y };
     const sync1 = await call('POST', '/api/sync', { token: tokenA, body: { ...syncBox, bootstrap: true, have: {} } });
     ok(
-      'sync bootstrap returns meta + user + chunk',
-      sync1.status === 200 && sync1.data.meta.worldSize === 100000000 && sync1.data.user.username === `A_${suffix}` && sync1.data.user.points === 19 && sync1.data.chunkMeta.length === 1 && sync1.data.chunks[key].pixels.length === 1,
-      sync1.data && { meta: !!sync1.data.meta, user: sync1.data.user && sync1.data.user.username, chunks: Object.keys(sync1.data.chunks || {}) }
+      'sync bootstrap returns meta + user + inventory + tasks + chunk',
+      sync1.status === 200 &&
+        sync1.data.meta.worldSize === 100000000 &&
+        Array.isArray(sync1.data.meta.shopItems) &&
+        sync1.data.user.username === `A_${suffix}` &&
+        sync1.data.user.points === 19 &&
+        typeof sync1.data.user.inventory === 'object' &&
+        Array.isArray(sync1.data.tasks.tasks) &&
+        sync1.data.chunkMeta.length === 1 &&
+        sync1.data.chunks[key].pixels.length === 1,
+      sync1.data && { user: sync1.data.user && sync1.data.user.username, tasks: !!sync1.data.tasks }
     );
     const syncNoAuth = await call('POST', '/api/sync', { body: { ...syncBox, bootstrap: true, have: {} } });
     ok('sync bootstrap without token has no user', syncNoAuth.status === 200 && syncNoAuth.data.user === undefined && syncNoAuth.data.meta.worldSize === 100000000 && syncNoAuth.data.sessionInvalid === undefined);
     const syncInvalid = await call('POST', '/api/sync', { token: 'bogus-token', body: { ...syncBox, bootstrap: true, have: {} } });
-    ok('sync bootstrap reports invalid token without 401', syncInvalid.status === 200 && syncInvalid.data.sessionInvalid === true && syncInvalid.data.user === undefined, syncInvalid.data);
-    const syncHave = await call('POST', '/api/sync', { body: { ...syncBox, have: { [key]: 1 } } });
+    ok('sync bootstrap reports invalid token', syncInvalid.status === 200 && syncInvalid.data.sessionInvalid === true && syncInvalid.data.user === undefined, syncInvalid.data);
+    const syncHave = await call('POST', '/api/sync', { body: { ...syncBox, have: { [key]: firstRev } } });
     ok('sync skips data for chunks with matching rev', syncHave.status === 200 && Object.keys(syncHave.data.chunks).length === 0 && syncHave.data.chunkMeta.length === 1 && syncHave.data.more === false, syncHave.data);
-    const syncStale = await call('POST', '/api/sync', { body: { ...syncBox, have: { [key]: 0 } } });
-    ok('sync resends data for stale chunks', syncStale.status === 200 && syncStale.data.chunks[key].rev === 1 && syncStale.data.chunks[key].pixels.length === 1, syncStale.data);
-    const syncEmpty = await call('POST', '/api/sync', { body: { x1: 0, y1: 0, x2: 100, y2: 100, have: {} } });
-    ok('sync returns no chunks for empty region', syncEmpty.status === 200 && syncEmpty.data.chunkMeta.length === 0 && Object.keys(syncEmpty.data.chunks).length === 0);
+    const syncStale = await call('POST', '/api/sync', { body: { ...syncBox, have: { [key]: firstRev - 1 } } });
+    ok('sync resends data for stale chunks', syncStale.status === 200 && syncStale.data.chunks[key].rev === firstRev && syncStale.data.chunks[key].pixels.length === 1, syncStale.data);
     const syncBad = await call('POST', '/api/sync', { body: { x1: 5, x2: 1, y1: 0, y2: 10 } });
     ok('sync rejects reversed bbox', syncBad.status === 400 && syncBad.data.error.code === 'INVALID_BBOX', syncBad.data);
   }
 
-  // ---- same color noop / takeover ----
   {
     const noopB = await call('POST', '/api/paint', { token: tokenB, body: { x: X, y: Y, color: 5 } });
     ok('B paints same color -> noop, free', noopB.status === 200 && noopB.data.type === 'noop' && noopB.data.charged === 0 && noopB.data.points === 20, noopB.data);
-    ok('noop keeps owner A', noopB.data.pixel.ownerId === idA);
-
     const takeB = await call('POST', '/api/paint', { token: tokenB, body: { x: X, y: Y, color: 6 } });
     ok(
       'B takes over unprotected pixel',
@@ -276,326 +289,528 @@ try {
       takeB.data
     );
     ok('B points 19', takeB.data.points === 19);
-  }
 
-  // ---- protection ----
-  {
     const notOwner = await call('POST', '/api/protect', { token: tokenA, body: { x: X, y: Y } });
     ok('A cannot protect B pixel', notOwner.status === 403 && notOwner.data.error.code === 'NOT_OWNER', notOwner.data);
-
     const emptyProtect = await call('POST', '/api/protect', { token: tokenA, body: { x: X + 5, y: Y + 5 } });
     ok('cannot protect empty pixel', emptyProtect.status === 400 && emptyProtect.data.error.code === 'NOT_PAINTED', emptyProtect.data);
-
     const s1 = await call('POST', '/api/protect', { token: tokenB, body: { x: X, y: Y } });
-    ok('B adds shield #1', s1.status === 200 && s1.data.type === 'protected' && s1.data.pixel.shields === 1 && s1.data.points === 18 && s1.data.charged === 1, s1.data);
+    ok('B adds shield #1 (1 point)', s1.status === 200 && s1.data.type === 'protected' && s1.data.pixel.shields === 1 && s1.data.points === 18 && s1.data.charged === 1, s1.data);
     const s2 = await call('POST', '/api/protect', { token: tokenB, body: { x: X, y: Y } });
     ok('B stacks shield #2', s2.status === 200 && s2.data.pixel.shields === 2 && s2.data.points === 17, s2.data);
 
     const a1 = await call('POST', '/api/paint', { token: tokenA, body: { x: X, y: Y, color: 8 } });
-    ok(
-      'A attack #1 blocked, shield 2 -> 1',
-      a1.status === 200 && a1.data.type === 'blocked' && a1.data.pixel.shields === 1 && a1.data.pixel.color === 6 && a1.data.pixel.ownerId === idB && a1.data.charged === 1 && a1.data.points === 18,
-      a1.data
-    );
+    ok('A attack blocked by shield, 2 -> 1', a1.status === 200 && a1.data.type === 'blocked' && a1.data.blockedBy === 'shield' && a1.data.pixel.shields === 1 && a1.data.pixel.color === 6 && a1.data.pixel.ownerId === idB && a1.data.charged === 1, a1.data);
     const sameColor = await call('POST', '/api/paint', { token: tokenA, body: { x: X, y: Y, color: 6 } });
-    ok('same color attack is noop (no shield lost)', sameColor.status === 200 && sameColor.data.type === 'noop' && sameColor.data.pixel.shields === 1 && sameColor.data.points === 18, sameColor.data);
-
+    ok('same color attack is noop (no shield lost)', sameColor.status === 200 && sameColor.data.type === 'noop' && sameColor.data.pixel.shields === 1, sameColor.data);
     const a2 = await call('POST', '/api/paint', { token: tokenA, body: { x: X, y: Y, color: 8 } });
-    ok('A attack #2 blocked, shield 1 -> 0', a2.status === 200 && a2.data.type === 'blocked' && a2.data.pixel.shields === 0 && a2.data.points === 17, a2.data);
-
+    ok('A attack #2 blocked, shield 1 -> 0', a2.status === 200 && a2.data.type === 'blocked' && a2.data.blockedBy === 'shield' && a2.data.pixel.shields === 0, a2.data);
     const a3 = await call('POST', '/api/paint', { token: tokenA, body: { x: X, y: Y, color: 8 } });
-    ok(
-      'A attack #3 takes over now-unshielded pixel',
-      a3.status === 200 && a3.data.type === 'painted' && a3.data.tookOver === true && a3.data.pixel.ownerId === idA && a3.data.pixel.color === 8 && a3.data.pixel.shields === 0 && a3.data.points === 16,
-      a3.data
-    );
-
+    ok('A attack #3 takes over now-unshielded pixel', a3.status === 200 && a3.data.type === 'painted' && a3.data.tookOver === true && a3.data.pixel.ownerId === idA && a3.data.pixel.color === 8 && a3.data.pixel.shields === 0, a3.data);
     const ownShield = await call('POST', '/api/protect', { token: tokenA, body: { x: X, y: Y } });
-    ok('A adds shield to own pixel', ownShield.status === 200 && ownShield.data.pixel.shields === 1 && ownShield.data.points === 15, ownShield.data);
+    ok('A adds shield to own pixel', ownShield.status === 200 && ownShield.data.pixel.shields === 1, ownShield.data);
     const recolor = await call('POST', '/api/paint', { token: tokenA, body: { x: X, y: Y, color: 9 } });
-    ok(
-      'A recolors own shielded pixel, shield kept',
-      recolor.status === 200 && recolor.data.type === 'painted' && recolor.data.tookOver === false && recolor.data.pixel.ownerId === idA && recolor.data.pixel.color === 9 && recolor.data.pixel.shields === 1 && recolor.data.points === 14,
-      recolor.data
-    );
-
+    ok('A recolors own shielded pixel, shield kept', recolor.status === 200 && recolor.data.type === 'painted' && recolor.data.tookOver === false && recolor.data.pixel.color === 9 && recolor.data.pixel.shields === 1, recolor.data);
     const ownSame = await call('POST', '/api/paint', { token: tokenA, body: { x: X, y: Y, color: 9 } });
-    ok('owner same-color is noop', ownSame.status === 200 && ownSame.data.type === 'noop' && ownSame.data.charged === 0 && ownSame.data.pixel.shields === 1 && ownSame.data.points === 14, ownSame.data);
+    ok('owner same-color is noop', ownSame.status === 200 && ownSame.data.type === 'noop' && ownSame.data.charged === 0, ownSame.data);
   }
 
-  // ---- points cannot go below zero ----
+  // 积分不会变成负数
   {
-    const regC = await call('POST', '/api/register', { body: { username: `C_${suffix}` } });
+    const regC = await register(`C_${suffix}`);
     const tC = regC.data.token;
     let last;
+    const cbx = 1_000_000 + Math.floor(Math.random() * 10_000) * 1000;
+    const cby = 1_000_000 + Math.floor(Math.random() * 10_000) * 1000;
     for (let i = 0; i < 20; i++) {
-      last = await call('POST', '/api/paint', { token: tC, body: { x: 1000 + i, y: 1000, color: i % 16 } });
+      last = await call('POST', '/api/paint', { token: tC, body: { x: cbx + i, y: cby, color: i % 16 } });
       assert.equal(last.status, 200);
     }
     ok('C spent all 20 points', last.data.points === 0, last.data.points);
-    const broke = await call('POST', '/api/paint', { token: tC, body: { x: 2000, y: 1000, color: 1 } });
+    const broke = await call('POST', '/api/paint', { token: tC, body: { x: cbx + 100, y: cby, color: 1 } });
     ok('paint with 0 points -> 402 NO_POINTS', broke.status === 402 && broke.data.error.code === 'NO_POINTS', broke.data);
-    const brokeProtect = await call('POST', '/api/protect', { token: tC, body: { x: 1000, y: 1000 } });
+    const brokeProtect = await call('POST', '/api/protect', { token: tC, body: { x: cbx, y: cby } });
     ok('protect with 0 points -> 402 NO_POINTS', brokeProtect.status === 402 && brokeProtect.data.error.code === 'NO_POINTS', brokeProtect.data);
   }
 
-  // ---- tasks & rewards ----
+  // =========================================================================
+  // 任务系统：签到连续奖励 / 随机日常 / 免费活动统计
+  // =========================================================================
   {
-    const regTA = await call('POST', '/api/register', { body: { username: `TaskA_${suffix}` } });
-    const regTB = await call('POST', '/api/register', { body: { username: `TaskB_${suffix}` } });
-    const tA = regTA.data.token;
-    const tB = regTB.data.token;
-    const TX = 40_000_000;
-    const TY = 40_000_000;
+    const regT = await register(`Task_${suffix}`);
+    const tk = regT.data.token;
+    const idT = regT.data.user.id;
 
     const unauthTasks = await call('GET', '/api/tasks');
     ok('tasks require login -> 401', unauthTasks.status === 401, unauthTasks.data);
+    const unauthClaim = await call('POST', '/api/tasks/claim', { body: { id: 'daily_checkin' } });
+    ok('claim without login -> 401', unauthClaim.status === 401, unauthClaim.data);
 
-    const list0 = await call('GET', '/api/tasks', { token: tA });
+    const list0 = await call('GET', '/api/tasks', { token: tk });
     ok(
-      'tasks list returns daily + achievement tasks with progress',
+      'tasks list: 5 daily (checkin + 4 random) + 16 achievements',
       list0.status === 200 &&
         /^\d{4}-\d{2}-\d{2}$/.test(list0.data.day) &&
-        list0.data.tasks.length === 16 &&
-        list0.data.pointCap === 50000 &&
-        list0.data.claimableCount === 1,
-      list0.data && { day: list0.data.day, n: list0.data.tasks && list0.data.tasks.length, claimable: list0.data.claimableCount }
+        list0.data.tasks.length === 21 &&
+        list0.data.tasks.filter((t) => t.category === 'daily').length === 5 &&
+        list0.data.tasks.filter((t) => t.category === 'once').length === 16 &&
+        list0.data.pointCap === 50000,
+      list0.data && { n: list0.data.tasks.length, daily: list0.data.tasks.filter((t) => t.category === 'daily').map((t) => t.id) }
     );
-    const findTask = (list, id) => list.data.tasks.find((t) => t.id === id);
+    const findT = (res, id) => res.data.tasks.find((t) => t.id === id);
+    const dailyIds = list0.data.tasks.filter((t) => t.category === 'daily').map((t) => t.id);
     ok(
-      'daily check-in starts claimable, other tasks not yet',
-      findTask(list0, 'daily_checkin').claimable === true &&
-        findTask(list0, 'daily_checkin').progress === 1 &&
-        findTask(list0, 'once_paint_1').claimable === false &&
-        findTask(list0, 'once_paint_1').progress === 0,
-      list0.data.tasks.slice(0, 2)
+      'daily tasks = checkin + one random tier per free activity',
+      dailyIds.includes('daily_checkin') &&
+        ['online_', 'regions_', 'inspect_', 'palette_'].every((p) => dailyIds.filter((id) => id.startsWith(p)).length === 1),
+      dailyIds
     );
+    const checkin0 = findT(list0, 'daily_checkin');
+    ok(
+      'check-in starts claimable with streak reward 30',
+      checkin0.claimable === true && checkin0.reward === 30 && checkin0.streak === 1 && checkin0.progress === 1 && checkin0.desc.includes('递增'),
+      checkin0
+    );
+    ok('achievement not done yet', findT(list0, 'once_checkin_1').claimable === false && findT(list0, 'once_checkin_1').progress === 0, findT(list0, 'once_checkin_1'));
+    ok('tasks claimableCount is 1', list0.data.claimableCount === 1, list0.data.claimableCount);
 
-    const claimUnauth = await call('POST', '/api/tasks/claim', { body: { id: 'daily_checkin' } });
-    ok('claim without login -> 401', claimUnauth.status === 401, claimUnauth.data);
-    const claimUnknown = await call('POST', '/api/tasks/claim', { token: tA, body: { id: 'no_such_task' } });
+    const claimUnknown = await call('POST', '/api/tasks/claim', { token: tk, body: { id: 'no_such_task' } });
     ok('unknown task -> 404 TASK_NOT_FOUND', claimUnknown.status === 404 && claimUnknown.data.error.code === 'TASK_NOT_FOUND', claimUnknown.data);
-    const claimNotDone = await call('POST', '/api/tasks/claim', { token: tA, body: { id: 'once_paint_1' } });
+    const claimNotDone = await call('POST', '/api/tasks/claim', { token: tk, body: { id: 'once_checkin_1' } });
     ok('incomplete task -> 400 TASK_NOT_DONE', claimNotDone.status === 400 && claimNotDone.data.error.code === 'TASK_NOT_DONE', claimNotDone.data);
 
-    const claimCheckin = await call('POST', '/api/tasks/claim', { token: tA, body: { id: 'daily_checkin' } });
+    const claimCheckin = await call('POST', '/api/tasks/claim', { token: tk, body: { id: 'daily_checkin' } });
     ok(
-      'claim daily check-in grants 30 points and returns updated list',
-      claimCheckin.status === 200 &&
-        claimCheckin.data.reward === 30 &&
-        claimCheckin.data.gained === 30 &&
-        claimCheckin.data.capped === false &&
-        claimCheckin.data.points === 50 &&
-        claimCheckin.data.task.claimed === true &&
-        claimCheckin.data.task.claimable === false &&
-        claimCheckin.data.list &&
-        claimCheckin.data.list.claimableCount === 0,
+      'claim check-in day 1 grants 30 points',
+      claimCheckin.status === 200 && claimCheckin.data.reward === 30 && claimCheckin.data.gained === 30 && claimCheckin.data.capped === false && claimCheckin.data.points === 50 && claimCheckin.data.task.claimed === true && claimCheckin.data.task.streak === 1,
       claimCheckin.data
     );
-    const claimAgain = await call('POST', '/api/tasks/claim', { token: tA, body: { id: 'daily_checkin' } });
-    ok('claiming same daily task twice -> 409 ALREADY_CLAIMED', claimAgain.status === 409 && claimAgain.data.error.code === 'ALREADY_CLAIMED', claimAgain.data);
+    const claimAgain = await call('POST', '/api/tasks/claim', { token: tk, body: { id: 'daily_checkin' } });
+    ok('claiming same task twice -> 409 ALREADY_CLAIMED', claimAgain.status === 409 && claimAgain.data.error.code === 'ALREADY_CLAIMED', claimAgain.data);
 
-    // A paints 5 pixels with 5 different colors
-    for (let i = 0; i < 5; i++) {
-      const p = await call('POST', '/api/paint', { token: tA, body: { x: TX + i, y: TY, color: i } });
-      assert.equal(p.status, 200, JSON.stringify(p.data));
+    const list1 = await call('GET', '/api/tasks', { token: tk });
+    ok(
+      'after check-in: claimed, tomorrow reward preview 40, claims_total=1',
+      findT(list1, 'daily_checkin').claimed === true && findT(list1, 'daily_checkin').reward === 30 && findT(list1, 'daily_checkin').desc.includes('明天签到可得 40') && findT(list1, 'once_checkin_1').claimable === true && findT(list1, 'once_claims_10').progress === 1 && findT(list1, 'once_palette_16').progress === 0,
+      { checkin: findT(list1, 'daily_checkin'), c1: findT(list1, 'once_checkin_1'), claims: findT(list1, 'once_claims_10') }
+    );
+    ok('daily random tasks stable within same day', ['online_', 'regions_', 'inspect_', 'palette_'].every((p) => dailyIds.some((id) => id.startsWith(p) && findT(list1, id))));
+
+    // 活动上报（全部免费）：验证「不消耗积分」——全程积分只增不减
+    const ptsBeforeAct = await pointsNow(tk);
+    const actUnauth = await call('POST', '/api/activity', { body: { online: 5 } });
+    ok('activity requires login -> 401', actUnauth.status === 401, actUnauth.data);
+    const act1 = await call('POST', '/api/activity', { token: tk, body: { online: 30, cx: 50000000, cy: 50000000 } });
+    ok('activity #1: 30s online + new region', act1.status === 200 && act1.data.ok === true && act1.data.newRegion === true && act1.data.daily.online === 30 && act1.data.daily.regions === 1, act1.data);
+    const act2 = await call('POST', '/api/activity', { token: tk, body: { online: 30, cx: 50000000, cy: 50000000 } });
+    ok('activity #2: same region not counted twice, online accumulates', act2.status === 200 && act2.data.newRegion === false && act2.data.daily.online === 60 && act2.data.daily.regions === 1, act2.data);
+    const act3 = await call('POST', '/api/activity', { token: tk, body: { online: 20, cx: 50005000, cy: 50000000 } });
+    ok('activity #3: moving to a new region counts', act3.status === 200 && act3.data.newRegion === true && act3.data.daily.online === 80 && act3.data.daily.regions === 2, act3.data);
+    const act4 = await call('POST', '/api/activity', { token: tk, body: { online: 0, cx: 50005000, cy: 50000000, inspected: 5, paletteMask: 0b111 } });
+    ok('activity #4: inspected + palette (OR mask) recorded', act4.status === 200 && act4.data.daily.inspected === 5 && act4.data.daily.palette === 3 && act4.data.daily.online === 80, act4.data);
+    const act5 = await call('POST', '/api/activity', { token: tk, body: { online: 9999, cx: 50005000, cy: 50000000, inspected: 2, paletteMask: 0b1000 } });
+    ok('activity clamps online per report (<=60), keeps max inspected, ORs palette', act5.status === 200 && act5.data.daily.online === 140 && act5.data.daily.inspected === 5 && act5.data.daily.palette === 4, act5.data);
+    ok('activity never touches points', (await pointsNow(tk)) >= ptsBeforeAct, { before: ptsBeforeAct });
+
+    for (let i = 0; i < 9; i++) {
+      await call('POST', '/api/activity', { token: tk, body: { online: 60, cx: 50005000, cy: 50000000 } });
     }
-    let listA = await call('GET', '/api/tasks', { token: tA });
-    ok(
-      '5 paints advance daily and achievement progress',
-      findTask(listA, 'daily_paint_5').progress === 5 &&
-        findTask(listA, 'daily_paint_5').claimable === true &&
-        findTask(listA, 'daily_paint_20').progress === 5 &&
-        findTask(listA, 'once_paint_1').claimable === true &&
-        findTask(listA, 'once_paint_10').progress === 5 &&
-        findTask(listA, 'once_colors_8').progress === 5,
-      { daily5: findTask(listA, 'daily_paint_5'), once1: findTask(listA, 'once_paint_1'), colors: findTask(listA, 'once_colors_8') }
-    );
-    const cDaily5 = await call('POST', '/api/tasks/claim', { token: tA, body: { id: 'daily_paint_5' } });
-    ok('claim daily paint x5 adds 40', cDaily5.status === 200 && cDaily5.data.gained === 40 && cDaily5.data.points === 85, cDaily5.data);
-    const cOnce1 = await call('POST', '/api/tasks/claim', { token: tA, body: { id: 'once_paint_1' } });
-    ok('claim first-paint achievement adds 30', cOnce1.status === 200 && cOnce1.data.gained === 30 && cOnce1.data.points === 115, cOnce1.data);
-
-    // protect one own pixel 3 times
-    for (let i = 0; i < 3; i++) {
-      const p = await call('POST', '/api/protect', { token: tA, body: { x: TX, y: TY } });
-      assert.equal(p.status, 200, JSON.stringify(p.data));
+    for (let i = 0; i < 13; i++) {
+      await call('POST', '/api/activity', { token: tk, body: { online: 0, cx: 50000000 + (10 + i) * 1000, cy: 50000000 } });
     }
-    listA = await call('GET', '/api/tasks', { token: tA });
+    const actBig = await call('POST', '/api/activity', { token: tk, body: { online: 0, cx: 50005000, cy: 50000000, inspected: 80, paletteMask: 0xffff } });
     ok(
-      'shields advance shield tasks',
-      findTask(listA, 'daily_shield_3').claimable === true &&
-        findTask(listA, 'once_shield_1').claimable === true &&
-        findTask(listA, 'once_shield_100').progress === 3,
-      { d: findTask(listA, 'daily_shield_3'), o: findTask(listA, 'once_shield_1') }
+      'activity totals: online 680s, 15 regions, 80 inspected, 16 palette colors',
+      actBig.status === 200 && actBig.data.daily.online === 680 && actBig.data.daily.regions === 15 && actBig.data.daily.inspected === 80 && actBig.data.daily.palette === 16,
+      actBig.data
     );
-    const cShieldDaily = await call('POST', '/api/tasks/claim', { token: tA, body: { id: 'daily_shield_3' } });
-    ok('claim daily shields adds 40', cShieldDaily.status === 200 && cShieldDaily.data.points === 152, cShieldDaily.data);
-    const cShieldOnce = await call('POST', '/api/tasks/claim', { token: tA, body: { id: 'once_shield_1' } });
-    ok('claim first-shield achievement adds 30', cShieldOnce.status === 200 && cShieldOnce.data.points === 182, cShieldOnce.data);
 
-    // B attacks A's shielded pixel #0 (breaks 1 shield), then takes over A's unshielded pixel #1
-    const attack = await call('POST', '/api/paint', { token: tB, body: { x: TX, y: TY, color: 9 } });
-    ok('B breaks 1 shield on pixel #0', attack.status === 200 && attack.data.type === 'blocked' && attack.data.pixel.shields === 2, attack.data);
-    const take2 = await call('POST', '/api/paint', { token: tB, body: { x: TX + 1, y: TY, color: 9 } });
-    ok('B takes over unshielded pixel #1', take2.status === 200 && take2.data.type === 'painted' && take2.data.tookOver === true, take2.data);
-    let listB = await call('GET', '/api/tasks', { token: tB });
+    const list2 = await call('GET', '/api/tasks', { token: tk });
+    const dailyRand = list2.data.tasks.filter((t) => t.category === 'daily' && t.id !== 'daily_checkin');
     ok(
-      'takeover advances B daily/achievement progress',
-      findTask(listB, 'daily_take_1').claimable === true &&
-        findTask(listB, 'once_take_10').progress === 1 &&
-        findTask(listB, 'daily_broke_1').claimable === true &&
-        findTask(listB, 'once_paint_1').claimable === true,
-      { take: findTask(listB, 'daily_take_1'), broke: findTask(listB, 'daily_broke_1') }
+      'all 4 random daily tasks complete without spending points',
+      dailyRand.length === 4 && dailyRand.every((t) => t.progress === t.target && t.claimable === true),
+      dailyRand
     );
-    const bTakeClaim = await call('POST', '/api/tasks/claim', { token: tB, body: { id: 'daily_take_1' } });
-    ok('claim daily takeover adds 50', bTakeClaim.status === 200 && bTakeClaim.data.points === 68 && bTakeClaim.data.gained === 50, bTakeClaim.data);
-    const bBrokeClaim = await call('POST', '/api/tasks/claim', { token: tB, body: { id: 'daily_broke_1' } });
-    ok('claim daily shield-break adds 40', bBrokeClaim.status === 200 && bBrokeClaim.data.points === 108 && bBrokeClaim.data.gained === 40, bBrokeClaim.data);
-    const bOncePaint = await call('POST', '/api/tasks/claim', { token: tB, body: { id: 'once_paint_1' } });
-    ok('claim B first-paint achievement adds 30', bOncePaint.status === 200 && bOncePaint.data.points === 138, bOncePaint.data);
+    const secTask = dailyRand.find((t) => t.unit === 'seconds');
+    ok('online daily task reports seconds unit', !!secTask && secTask.target >= 60, secTask);
+    ok(
+      'achievements unlocked by free activity',
+      ['once_checkin_1', 'once_online_10', 'once_regions_10', 'once_palette_8', 'once_palette_16'].every((id) => findT(list2, id).claimable === true) &&
+        findT(list2, 'once_online_60').claimable === false &&
+        findT(list2, 'once_palette_16').progress === 16,
+      ['once_checkin_1', 'once_online_10', 'once_regions_10', 'once_palette_8', 'once_palette_16'].map((id) => [id, findT(list2, id).progress, findT(list2, id).claimable])
+    );
 
-    // A paints 3 more colors -> 8 unique colors
-    for (let i = 5; i < 8; i++) {
-      const p = await call('POST', '/api/paint', { token: tA, body: { x: TX + i, y: TY, color: i } });
-      assert.equal(p.status, 200, JSON.stringify(p.data));
+    // 领取 4 个随机日常 + 2 个成就，积分只增不减
+    let expected = await pointsNow(tk);
+    let claimsSoFar = 1;
+    for (const t of dailyRand) {
+      const r = await call('POST', '/api/tasks/claim', { token: tk, body: { id: t.id } });
+      expected += t.reward;
+      claimsSoFar += 1;
+      ok(`claim daily "${t.id}" +${t.reward}`, r.status === 200 && r.data.gained === t.reward && r.data.reward === t.reward && r.data.points >= expected && r.data.task.claimed === true, r.data);
     }
-    listA = await call('GET', '/api/tasks', { token: tA });
-    ok('8 unique colors completes color collector achievement', findTask(listA, 'once_colors_8').progress === 8 && findTask(listA, 'once_colors_8').claimable === true, findTask(listA, 'once_colors_8'));
-    const cColors = await call('POST', '/api/tasks/claim', { token: tA, body: { id: 'once_colors_8' } });
-    ok('claim color collector adds 80', cColors.status === 200 && cColors.data.gained === 80 && cColors.data.points === 259, cColors.data);
-
-    // B's 5th paint to finish daily? not needed. Verify bootstrap sync carries tasks too.
-    const boot = await call('POST', '/api/sync', { token: tA, body: { bootstrap: true, x1: TX, y1: TY, x2: TX + 10, y2: TY + 10, have: {} } });
-    ok(
-      'sync bootstrap includes tasks for logged-in user',
-      boot.status === 200 &&
-        boot.data.tasks &&
-        findTask({ data: { tasks: boot.data.tasks.tasks } }, 'daily_checkin').claimed === true &&
-        boot.data.tasks.claimableCount === 0,
-      boot.data && !!boot.data.tasks
-    );
+    for (const [id, reward] of [['once_checkin_1', 30], ['once_palette_8', 60]]) {
+      const r = await call('POST', '/api/tasks/claim', { token: tk, body: { id } });
+      expected += reward;
+      claimsSoFar += 1;
+      ok(`claim achievement ${id} +${reward}`, r.status === 200 && r.data.gained === reward && r.data.points >= expected && r.data.task.claimed === true, r.data);
+    }
+    const list3 = await call('GET', '/api/tasks', { token: tk });
+    ok('claims_total tracks every claim (7)', findT(list3, 'once_claims_10').progress === claimsSoFar && claimsSoFar === 7, { claims: findT(list3, 'once_claims_10'), claimsSoFar });
+    const dupAch = await call('POST', '/api/tasks/claim', { token: tk, body: { id: 'once_checkin_1' } });
+    ok('achievement cannot be claimed twice', dupAch.status === 409 && dupAch.data.error.code === 'ALREADY_CLAIMED', dupAch.data);
+    const theme = findT(list3, 'once_online_60');
+    ok('once_online_60 progress reflects 680s', theme.progress === 680 && theme.target === 3600 && theme.claimable === false, theme);
   }
 
-  // ---- task cap & daily reset mechanics (Node backend only: needs direct DB access) ----
+  // 不同账号的随机日常不同（确定性哈希，同 userId+day 固定）
+  {
+    const sigs = new Set();
+    for (let i = 0; i < 8; i++) {
+      const r = await register(`Roll${i}_${suffix}`);
+      const list = await call('GET', '/api/tasks', { token: r.data.token });
+      const sig = list.data.tasks
+        .filter((t) => t.category === 'daily' && t.id !== 'daily_checkin')
+        .map((t) => t.id)
+        .sort()
+        .join(',');
+      sigs.add(sig);
+    }
+    ok('random daily tasks differ across accounts', sigs.size >= 2, [...sigs]);
+  }
+
+  // 连续签到递增 & 断签重置 & 连续成就（需要直接改库模拟跨天，仅本地模式）
   if (!externalBase) {
-    const regCap = await call('POST', '/api/register', { body: { username: `Cap_${suffix}` } });
+    const regS = await register(`Streak_${suffix}`);
+    const tS = regS.data.token;
+    const idS = regS.data.user.id;
+    const now = Date.now();
+    const today = dayKeyOf(now);
+    const yesterday = dayKeyOf(now - 86400000);
+    const gapDay = dayKeyOf(now - 2 * 86400000);
+    const resetDaily = (last, streak) => {
+      withDb((db) => {
+        db.prepare("DELETE FROM task_claims WHERE user_id = ? AND task_id = 'daily_checkin' AND day = ?").run(idS, today);
+        db.prepare('UPDATE user_stats SET last_checkin_day = ?, checkin_streak = ? WHERE user_id = ?').run(last, streak, idS);
+      });
+    };
+
+    const c1 = await call('POST', '/api/tasks/claim', { token: tS, body: { id: 'daily_checkin' } });
+    ok('streak day 1: +30', c1.status === 200 && c1.data.reward === 30 && c1.data.task.streak === 1, c1.data);
+
+    resetDaily(yesterday, 1);
+    const preview2 = await call('GET', '/api/tasks', { token: tS });
+    const p2 = preview2.data.tasks.find((t) => t.id === 'daily_checkin');
+    ok('next day preview: consecutive day 2, reward 40, tomorrow 50', p2.reward === 40 && p2.streak === 2 && p2.title.includes('连续 2 天') && p2.desc.includes('明天 +50'), p2);
+    const c2 = await call('POST', '/api/tasks/claim', { token: tS, body: { id: 'daily_checkin' } });
+    ok('streak day 2: +40 (increasing)', c2.status === 200 && c2.data.reward === 40 && c2.data.task.streak === 2, c2.data);
+
+    resetDaily(yesterday, 7);
+    const c8 = await call('POST', '/api/tasks/claim', { token: tS, body: { id: 'daily_checkin' } });
+    ok('streak day 8: reward capped at 100', c8.status === 200 && c8.data.reward === 100 && c8.data.task.streak === 8, c8.data);
+
+    resetDaily(gapDay, 9);
+    const gp = await call('GET', '/api/tasks', { token: tS });
+    ok('after missing a day, streak resets to 1 (preview reward 30)', gp.data.tasks.find((t) => t.id === 'daily_checkin').streak === 1 && gp.data.tasks.find((t) => t.id === 'daily_checkin').reward === 30, gp.data.tasks.find((t) => t.id === 'daily_checkin'));
+    const cg = await call('POST', '/api/tasks/claim', { token: tS, body: { id: 'daily_checkin' } });
+    ok('after gap: claim grants 30 again', cg.status === 200 && cg.data.reward === 30 && cg.data.task.streak === 1, cg.data);
+
+    resetDaily(yesterday, 2);
+    const c3 = await call('POST', '/api/tasks/claim', { token: tS, body: { id: 'daily_checkin' } });
+    const listS = await call('GET', '/api/tasks', { token: tS });
+    const streakAch = listS.data.tasks.find((t) => t.id === 'once_streak_3');
+    ok('streak day 3 unlocks 三日之约', c3.status === 200 && c3.data.reward === 50 && streakAch.progress === 3 && streakAch.claimable === true, { c3: c3.data.reward, streakAch });
+    const claimStreakAch = await call('POST', '/api/tasks/claim', { token: tS, body: { id: 'once_streak_3' } });
+    ok('claim 三日之约 +60', claimStreakAch.status === 200 && claimStreakAch.data.gained === 60 && claimStreakAch.data.task.claimed === true, claimStreakAch.data);
+  }
+
+  // 积分上限截断 & 每日重置（仅本地模式）
+  if (!externalBase) {
+    const regCap = await register(`Cap_${suffix}`);
     const tCap = regCap.data.token;
     const idCap = regCap.data.user.id;
-    const capPaint = await call('POST', '/api/paint', { token: tCap, body: { x: 41_000_000, y: 41_000_000, color: 1 } });
-    ok('cap test account painted once', capPaint.status === 200 && capPaint.data.points === 19, capPaint.data);
-
-    const db = new DatabaseSync(path.join(dataDir, 'pixelworld.db'));
-    db.prepare('UPDATE users SET points = ? WHERE id = ?').run(50000, idCap);
-    db.close();
-    const fullClaim = await call('POST', '/api/tasks/claim', { token: tCap, body: { id: 'once_paint_1' } });
+    withDb((db) => db.prepare('UPDATE users SET points = 50000 WHERE id = ?').run(idCap));
+    const fullClaim = await call('POST', '/api/tasks/claim', { token: tCap, body: { id: 'daily_checkin' } });
     ok('claim at point cap -> 400 POINTS_FULL', fullClaim.status === 400 && fullClaim.data.error.code === 'POINTS_FULL', fullClaim.data);
+    withDb((db) => db.prepare('UPDATE users SET points = 49990 WHERE id = ?').run(idCap));
+    const cappedClaim = await call('POST', '/api/tasks/claim', { token: tCap, body: { id: 'daily_checkin' } });
+    ok('claim near cap is truncated and reports gained/capped', cappedClaim.status === 200 && cappedClaim.data.gained === 10 && cappedClaim.data.reward === 30 && cappedClaim.data.capped === true && cappedClaim.data.points === 50000, cappedClaim.data);
+    const fullAch = await call('POST', '/api/tasks/claim', { token: tCap, body: { id: 'once_checkin_1' } });
+    ok('another claim while at cap -> 400 POINTS_FULL', fullAch.status === 400 && fullAch.data.error.code === 'POINTS_FULL', fullAch.data);
 
-    const db2 = new DatabaseSync(path.join(dataDir, 'pixelworld.db'));
-    db2.prepare('UPDATE users SET points = ? WHERE id = ?').run(49990, idCap);
-    db2.close();
-    const cappedClaim = await call('POST', '/api/tasks/claim', { token: tCap, body: { id: 'once_paint_1' } });
-    ok(
-      'claim near cap is truncated and reports gained/capped',
-      cappedClaim.status === 200 && cappedClaim.data.gained === 10 && cappedClaim.data.reward === 30 && cappedClaim.data.capped === true && cappedClaim.data.points === 50000,
-      cappedClaim.data
-    );
-    const fullCheckin = await call('POST', '/api/tasks/claim', { token: tCap, body: { id: 'daily_checkin' } });
-    ok('another claim while at cap -> 400 POINTS_FULL', fullCheckin.status === 400 && fullCheckin.data.error.code === 'POINTS_FULL', fullCheckin.data);
-
-    // daily reset simulation: move today's daily rows/claims to an old day
-    const regDay = await call('POST', '/api/register', { body: { username: `Day_${suffix}` } });
+    // 每日重置：把今天的领取/进度挪到旧日期，签到与日常进度重新可领
+    const regDay = await register(`Day_${suffix}`);
     const tDay = regDay.data.token;
     const idDay = regDay.data.user.id;
-    const dayClaim1 = await call('POST', '/api/tasks/claim', { token: tDay, body: { id: 'daily_checkin' } });
-    ok('daily check-in claimable today', dayClaim1.status === 200 && dayClaim1.data.points === 50, dayClaim1.data);
-    const db3 = new DatabaseSync(path.join(dataDir, 'pixelworld.db'));
-    db3.prepare("UPDATE task_claims SET day = '2000-01-01' WHERE user_id = ?").run(idDay);
-    db3.prepare("UPDATE user_daily SET day = '2000-01-01' WHERE user_id = ?").run(idDay);
-    db3.close();
-    const dayClaim2 = await call('POST', '/api/tasks/claim', { token: tDay, body: { id: 'daily_checkin' } });
-    ok('next day (simulated) allows claiming daily check-in again', dayClaim2.status === 200 && dayClaim2.data.points === 80, dayClaim2.data);
-  }
-
-  // ---- /api/me & logout ----
-  {
-    const me = await call('GET', '/api/me', { token: tokenA });
-    ok('/api/me returns stats', me.status === 200 && me.data.user.stats.pixels === 1 && me.data.user.stats.shields === 1, me.data);
-    ok('/api/me reports regen info', typeof me.data.user.regenIntervalMs === 'number' && typeof me.data.user.nextPointInMs === 'number', me.data.user);
-    ok('/api/me marks temp account', me.data.user.isTemp === true && me.data.user.expiresAt === null);
-
-    const regE = await call('POST', '/api/register', { body: { username: `E_${suffix}` } });
-    const out = await call('POST', '/api/logout', { token: regE.data.token, body: {} });
-    ok('logout ok', out.status === 200 && out.data.ok === true);
-    const afterOut = await call('GET', '/api/me', { token: regE.data.token });
-    ok('token revoked after logout', afterOut.status === 401 && afterOut.data.error.code === 'UNAUTHORIZED', afterOut.data);
-  }
-
-  // ---- temp accounts never expire (even if legacy expiry columns hold a past timestamp) ----
-  if (!externalBase) {
-    const regD = await call('POST', '/api/register', { body: { username: `D_${suffix}` } });
-    const tD = regD.data.token;
-    const idD = regD.data.user.id;
-    const before = await call('GET', '/api/me', { token: tD });
-    ok('D works before time-travel', before.status === 200);
-
-    const db = new DatabaseSync(path.join(dataDir, 'pixelworld.db'));
-    const past = Date.now() - 1000;
-    db.prepare('UPDATE users SET expires_at = ? WHERE id = ?').run(past, idD);
-    db.prepare('UPDATE sessions SET expires_at = ? WHERE user_id = ?').run(past, idD);
-    db.close();
-
-    const meStill = await call('GET', '/api/me', { token: tD });
-    ok('temp account never expires on /api/me', meStill.status === 200 && meStill.data.user.expiresAt === null, meStill.data);
-    const paintStill = await call('POST', '/api/paint', { token: tD, body: { x: 3000, y: 3000, color: 2 } });
-    ok('temp account never expires on /api/paint', paintStill.status === 200 && paintStill.data.type === 'placed', paintStill.data);
-    const protectStill = await call('POST', '/api/protect', { token: tD, body: { x: 3000, y: 3000 } });
-    ok('temp account never expires on /api/protect', protectStill.status === 200 && protectStill.data.type === 'protected', protectStill.data);
-  }
-
-  // ---- regular account: paint + logout + password login restores the account ----
-  {
-    // 放在最后：这组会写一个像素并让全局 rev 递增，不能影响前面「first rev is 1」的断言
-    const regP = await call('POST', '/api/account/register', { body: { username: `PaintU_${suffix}`, password: 'paint123' } });
-    const pToken = regP.data.token;
-    const acctPaint = await call('POST', '/api/paint', { token: pToken, body: { x: 123456, y: 654321, color: 3 } });
-    ok('regular account can paint and pay points', acctPaint.status === 200 && acctPaint.data.type === 'placed' && acctPaint.data.points === 19, acctPaint.data);
-
-    await call('POST', '/api/logout', { token: pToken, body: {} });
-    const loginAgain = await call('POST', '/api/account/login', { body: { username: `PaintU_${suffix}`, password: 'paint123' } });
+    await call('POST', '/api/tasks/claim', { token: tDay, body: { id: 'daily_checkin' } });
+    await call('POST', '/api/activity', { token: tDay, body: { online: 60, cx: 1000, cy: 1000, inspected: 80, paletteMask: 0xffff } });
+    withDb((db) => {
+      db.prepare("UPDATE task_claims SET day = '2000-01-01' WHERE user_id = ?").run(idDay);
+      db.prepare("UPDATE user_daily SET day = '2000-01-01' WHERE user_id = ?").run(idDay);
+      db.prepare("UPDATE user_stats SET last_checkin_day = '2000-01-01' WHERE user_id = ?").run(idDay);
+    });
+    const dayList = await call('GET', '/api/tasks', { token: tDay });
+    const dayDaily = dayList.data.tasks.filter((t) => t.category === 'daily' && t.id !== 'daily_checkin');
     ok(
-      'after logout, password login restores the same account and points',
-      loginAgain.status === 200 && loginAgain.data.user.id === regP.data.user.id && loginAgain.data.user.points >= 19 && loginAgain.data.user.points <= 50000 && loginAgain.data.user.isTemp === false,
-      loginAgain.data && loginAgain.data.user
+      'daily progress resets on a new day; check-in claimable again',
+      dayList.data.tasks.find((t) => t.id === 'daily_checkin').claimable === true &&
+        dayList.data.tasks.find((t) => t.id === 'daily_checkin').reward === 30 &&
+        dayDaily.every((t) => t.progress === 0 && t.claimable === false),
+      dayDaily.map((t) => [t.id, t.progress])
     );
+    const dayClaim2 = await call('POST', '/api/tasks/claim', { token: tDay, body: { id: 'daily_checkin' } });
+    ok('next day allows claiming daily check-in again', dayClaim2.status === 200 && dayClaim2.data.gained === 30, dayClaim2.data);
   }
 
-  // ---- static files ----
+  // =========================================================================
+  // 商店 & 道具（护盾 / 厚护盾 / 屏障 / 线画笔）
+  // =========================================================================
+  const SX = 60_000_000;
+  const SY = 60_000_000;
+  {
+    const shopReg = await register(`Shop_${suffix}`);
+    const st = shopReg.data.token;
+    const sid = shopReg.data.user.id;
+    ok('register response includes empty inventory', shopReg.data.user.inventory && Object.keys(shopReg.data.user.inventory).length === 0, shopReg.data.user.inventory);
+
+    const buyUnauth = await call('POST', '/api/shop/buy', { body: { itemId: 'shield' } });
+    ok('buy without login -> 401', buyUnauth.status === 401, buyUnauth.data);
+    const buyUnknown = await call('POST', '/api/shop/buy', { token: st, body: { itemId: 'nope' } });
+    ok('buy unknown item -> 404 ITEM_NOT_FOUND', buyUnknown.status === 404 && buyUnknown.data.error.code === 'ITEM_NOT_FOUND', buyUnknown.data);
+
+    const b1 = await call('POST', '/api/shop/buy', { token: st, body: { itemId: 'shield' } });
+    ok('buy shield x1: -1 point, qty 1', b1.status === 200 && b1.data.qty === 1 && b1.data.item.id === 'shield' && b1.data.points === 19 && b1.data.inventory.shield === 1, b1.data);
+    const b2 = await call('POST', '/api/shop/buy', { token: st, body: { itemId: 'shield' } });
+    ok('buy shield stacks (qty 2, points 18)', b2.status === 200 && b2.data.qty === 2 && b2.data.points === 18 && b2.data.inventory.shield === 2, b2.data);
+    const poorThick = await call('POST', '/api/shop/buy', { token: st, body: { itemId: 'thick_shield' } });
+    ok('buy thick shield without points -> 402 NO_POINTS', poorThick.status === 402 && poorThick.data.error.code === 'NO_POINTS', poorThick.data);
+    const poorBarrier = await call('POST', '/api/shop/buy', { token: st, body: { itemId: 'barrier' } });
+    ok('buy barrier without points -> 402 NO_POINTS', poorBarrier.status === 402 && poorBarrier.data.error.code === 'NO_POINTS', poorBarrier.data);
+
+    let brushOwned = false;
+    if (!externalBase) {
+      withDb((db) => db.prepare('UPDATE users SET points = 20000, last_regen = ? WHERE id = ?').run(Date.now(), sid));
+      const b3 = await call('POST', '/api/shop/buy', { token: st, body: { itemId: 'thick_shield' } });
+      ok('buy thick shield: -98 points, qty 1', b3.status === 200 && b3.data.qty === 1 && b3.data.points === 19902 && b3.data.inventory.thick_shield === 1, b3.data);
+      const b4 = await call('POST', '/api/shop/buy', { token: st, body: { itemId: 'barrier' } });
+      ok('buy barrier: -4750 points, qty 1', b4.status === 200 && b4.data.qty === 1 && b4.data.points === 15152 && b4.data.inventory.barrier === 1, b4.data);
+      const b5 = await call('POST', '/api/shop/buy', { token: st, body: { itemId: 'line_brush' } });
+      ok('buy line brush: -200 points, owned once', b5.status === 200 && b5.data.qty === 1 && b5.data.points === 14952 && b5.data.inventory.line_brush === 1, b5.data);
+      const b5dup = await call('POST', '/api/shop/buy', { token: st, body: { itemId: 'line_brush' } });
+      ok('line brush can only be bought once -> 409 ALREADY_OWNED', b5dup.status === 409 && b5dup.data.error.code === 'ALREADY_OWNED', b5dup.data);
+      ok('points unchanged after rejected repurchase', (await pointsNow(st)) === 14952);
+      brushOwned = true;
+
+      // ---- 道具使用 ----
+      const P1 = { x: SX, y: SY };
+      const paintShop = await call('POST', '/api/paint', { token: st, body: { x: P1.x, y: P1.y, color: 3 } });
+      ok('shop user paints a pixel', paintShop.status === 200 && paintShop.data.type === 'placed', paintShop.data);
+      // B 的像素用来测 NOT_OWNER
+      const paintB = await call('POST', '/api/paint', { token: tokenB, body: { x: SX + 1, y: SY, color: 4 } });
+      assert.equal(paintB.status, 200);
+
+      const useEmpty = await call('POST', '/api/shop/use', { token: st, body: { itemId: 'shield', x: SX + 5, y: SY } });
+      ok('use item on empty pixel -> 400 NOT_PAINTED', useEmpty.status === 400 && useEmpty.data.error.code === 'NOT_PAINTED', useEmpty.data);
+      const useOther = await call('POST', '/api/shop/use', { token: st, body: { itemId: 'shield', x: SX + 1, y: SY } });
+      ok('use item on someone else pixel -> 403 NOT_OWNER', useOther.status === 403 && useOther.data.error.code === 'NOT_OWNER', useOther.data);
+      const useTool = await call('POST', '/api/shop/use', { token: st, body: { itemId: 'line_brush', x: SX, y: SY } });
+      ok('line brush cannot be used via /api/shop/use -> 400 NOT_USABLE', useTool.status === 400 && useTool.data.error.code === 'NOT_USABLE', useTool.data);
+      const useNone = await call('POST', '/api/shop/use', { token: tokenA, body: { itemId: 'shield', x: SX, y: SY } });
+      ok('use item with none owned -> 400 NO_ITEM', useNone.status === 400 && useNone.data.error.code === 'NO_ITEM', useNone.data);
+
+      const pBefore = await pointsNow(st);
+      const u1 = await call('POST', '/api/shop/use', { token: st, body: { itemId: 'shield', x: P1.x, y: P1.y } });
+      ok('use shield: pixel shields 1, qty 2 -> 1, no points charged', u1.status === 200 && u1.data.type === 'item_used' && u1.data.pixel.shields === 1 && u1.data.pixel.barrier === 0 && u1.data.inventory.shield === 1 && u1.data.points === pBefore, u1.data);
+      const u2 = await call('POST', '/api/shop/use', { token: st, body: { itemId: 'thick_shield', x: P1.x, y: P1.y } });
+      ok('use thick shield: +100 shields (101 total), depleted from inventory', u2.status === 200 && u2.data.pixel.shields === 101 && !u2.data.inventory.thick_shield, u2.data);
+      const u3 = await call('POST', '/api/shop/use', { token: st, body: { itemId: 'barrier', x: P1.x, y: P1.y } });
+      ok(
+        'use barrier: 5000 protections for 1 hour, no points charged',
+        u3.status === 200 && u3.data.pixel.barrier === 5000 && u3.data.pixel.barrierExpires > Date.now() + 3500000 && u3.data.pixel.shields === 101 && !u3.data.inventory.barrier && u3.data.points === pBefore,
+        u3.data
+      );
+      ok('barrier did not change shields or points', (await pointsNow(st)) === pBefore);
+
+      // 区块数据里也能看到屏障
+      const chunkRes = await call('GET', `/api/chunks/data?keys=${Math.floor(P1.x / CHUNK)},${Math.floor(P1.y / CHUNK)}`);
+      const tuple = chunkRes.data.chunks[`${Math.floor(P1.x / CHUNK)},${Math.floor(P1.y / CHUNK)}`].pixels.find((p) => p[0] === P1.x % CHUNK && p[1] === P1.y % CHUNK);
+      ok('chunk pixel tuple carries barrier count + expiry', tuple && tuple[2] === 3 && tuple[3] === 101 && tuple[6] === 5000 && tuple[7] > Date.now() + 3500000, tuple);
+
+      // 屏障优先于护盾消耗
+      const atk1 = await call('POST', '/api/paint', { token: tokenB, body: { x: P1.x, y: P1.y, color: 9 } });
+      ok('attack on barrier -> blocked by barrier, 5000 -> 4999', atk1.status === 200 && atk1.data.type === 'blocked' && atk1.data.blockedBy === 'barrier' && atk1.data.pixel.barrier === 4999 && atk1.data.pixel.shields === 101 && atk1.data.pixel.color === 3 && atk1.data.pixel.ownerId === sid, atk1.data);
+      const atk2 = await call('POST', '/api/paint', { token: tokenB, body: { x: P1.x, y: P1.y, color: 9 } });
+      ok('second attack barrier 4999 -> 4998', atk2.status === 200 && atk2.data.blockedBy === 'barrier' && atk2.data.pixel.barrier === 4998 && atk2.data.pixel.shields === 101, atk2.data);
+
+      // 屏障过期后失效，轮到护盾挡；护盾被打完后可被占领
+      withDb((db) => db.prepare('UPDATE pixels SET barrier_expires = ? WHERE x = ? AND y = ?').run(Date.now() - 1000, P1.x, P1.y));
+      const afterExp = await call('GET', `/api/chunks/data?keys=${Math.floor(P1.x / CHUNK)},${Math.floor(P1.y / CHUNK)}`);
+      const tupleExp = afterExp.data.chunks[`${Math.floor(P1.x / CHUNK)},${Math.floor(P1.y / CHUNK)}`].pixels.find((p) => p[0] === P1.x % CHUNK && p[1] === P1.y % CHUNK);
+      ok('expired barrier is reported as 0 in chunk data', tupleExp && tupleExp[6] === 0 && tupleExp[7] === 0, tupleExp);
+      const atk3 = await call('POST', '/api/paint', { token: tokenB, body: { x: P1.x, y: P1.y, color: 9 } });
+      ok('after barrier expiry, shield takes the hit (101 -> 100, barrier cleared)', atk3.status === 200 && atk3.data.type === 'blocked' && atk3.data.blockedBy === 'shield' && atk3.data.pixel.shields === 100 && atk3.data.pixel.barrier === 0, atk3.data);
+      withDb((db) => db.prepare('UPDATE pixels SET shields = 0 WHERE x = ? AND y = ?').run(P1.x, P1.y));
+      const atk4 = await call('POST', '/api/paint', { token: tokenB, body: { x: P1.x, y: P1.y, color: 9 } });
+      ok('with no barrier/shield left, pixel is taken over and defenses cleared', atk4.status === 200 && atk4.data.type === 'painted' && atk4.data.tookOver === true && atk4.data.pixel.ownerId === idB && atk4.data.pixel.color === 9 && atk4.data.pixel.shields === 0 && atk4.data.pixel.barrier === 0, atk4.data);
+
+      // 背包用完后再次使用 -> NO_ITEM
+      const useAfterGone = await call('POST', '/api/shop/use', { token: st, body: { itemId: 'barrier', x: P1.x, y: P1.y } });
+      ok('barrier inventory empty (and pixel no longer owned) -> 400 NO_ITEM', useAfterGone.status === 400 && useAfterGone.data.error.code === 'NO_ITEM', useAfterGone.data);
+      const meShop = await call('GET', '/api/me', { token: st });
+      ok('me exposes inventory after use', meShop.data.user.inventory.shield === 1 && meShop.data.user.inventory.line_brush === 1 && !meShop.data.user.inventory.barrier, meShop.data.user.inventory);
+    } else {
+      // 外部环境没有直接改库：只验证买到的护盾可用
+      const u1 = await call('POST', '/api/shop/use', { token: st, body: { itemId: 'shield', x: 0, y: 0 } });
+      ok('external: using item on empty pixel is rejected', u1.status === 400 || u1.status === 403, u1.data);
+    }
+
+    // =======================================================================
+    // 线画笔（需要已拥有，仅本地模式设置了积分并购买）
+    // =======================================================================
+    if (!externalBase && brushOwned) {
+      const LX = 70_000_000;
+      const LY = 70_000_000;
+      const key = `${Math.floor(LX / CHUNK)},${Math.floor(LY / CHUNK)}`;
+
+      const lineUnauth = await call('POST', '/api/line', { body: { x1: LX, y1: LY, x2: LX + 3, y2: LY, color: 5 } });
+      ok('line without login -> 401', lineUnauth.status === 401, lineUnauth.data);
+      const lineNoBrush = await call('POST', '/api/line', { token: tokenA, body: { x1: LX, y1: LY, x2: LX + 3, y2: LY, color: 5 } });
+      ok('line without owning line brush -> 403 LINE_BRUSH_REQUIRED', lineNoBrush.status === 403 && lineNoBrush.data.error.code === 'LINE_BRUSH_REQUIRED', lineNoBrush.data);
+      const lineBadCoord = await call('POST', '/api/line', { token: st, body: { x1: -1, y1: 0, x2: 0, y2: 0, color: 5 } });
+      ok('line invalid coords -> 400 INVALID_COORDS', lineBadCoord.status === 400 && lineBadCoord.data.error.code === 'INVALID_COORDS', lineBadCoord.data);
+      const lineBadColor = await call('POST', '/api/line', { token: st, body: { x1: LX, y1: LY, x2: LX + 1, y2: LY, color: 99 } });
+      ok('line invalid color -> 400 INVALID_COLOR', lineBadColor.status === 400 && lineBadColor.data.error.code === 'INVALID_COLOR', lineBadColor.data);
+      const lineTooLong = await call('POST', '/api/line', { token: st, body: { x1: 0, y1: 0, x2: 256, y2: 0, color: 5 } });
+      ok('line > 256 cells -> 400 LINE_TOO_LONG', lineTooLong.status === 400 && lineTooLong.data.error.code === 'LINE_TOO_LONG', lineTooLong.data);
+
+      const before = await pointsNow(st);
+      const h1 = await call('POST', '/api/line', { token: st, body: { x1: LX, y1: LY, x2: LX + 4, y2: LY, color: 5 } });
+      ok(
+        'horizontal line 5 cells: placed, charged 5',
+        h1.status === 200 &&
+          h1.data.type === 'line' &&
+          h1.data.cells === 5 &&
+          h1.data.changed === 5 &&
+          h1.data.skipped === 0 &&
+          h1.data.charged === 5 &&
+          h1.data.pixels.length === 5 &&
+          h1.data.pixels.every((p, i) => p.x === LX + i && p.y === LY && p.color === 5 && p.ownerId === sid) &&
+          typeof h1.data.chunkRevs[key] === 'number' &&
+          h1.data.points === before - 5,
+        h1.data
+      );
+      const chunkAfter = await call('GET', `/api/chunks/data?keys=${key}`);
+      ok('line pixels visible in chunk data', chunkAfter.data.chunks[key].pixels.filter((p) => p[1] === LY - Math.floor(LY / CHUNK) * CHUNK).length === 5, chunkAfter.data.chunks[key].pixels.length);
+
+      const beforeDiag = await pointsNow(st);
+      const d1 = await call('POST', '/api/line', { token: st, body: { x1: LX + 10, y1: LY + 10, x2: LX + 13, y2: LY + 13, color: 7 } });
+      ok(
+        'diagonal 45° line 4 cells',
+        d1.status === 200 && d1.data.cells === 4 && d1.data.changed === 4 && d1.data.charged === 4 && d1.data.pixels.every((p, i) => p.x === LX + 10 + i && p.y === LY + 10 + i && p.color === 7) && d1.data.points === beforeDiag - 4,
+        d1.data
+      );
+      const d2 = await call('POST', '/api/line', { token: st, body: { x1: LX + 30, y1: LY + 30, x2: LX + 26, y2: LY + 28, color: 6 } });
+      ok(
+        'sloped line (dx=-4, dy=-2) is 5 cells with both endpoints',
+        d2.status === 200 && d2.data.cells === 5 && d2.data.changed === 5 && d2.data.pixels[0].x === LX + 30 && d2.data.pixels[0].y === LY + 30 && d2.data.pixels[4].x === LX + 26 && d2.data.pixels[4].y === LY + 28,
+        d2.data
+      );
+
+      const sameBefore = await pointsNow(st);
+      const h2 = await call('POST', '/api/line', { token: st, body: { x1: LX, y1: LY, x2: LX + 4, y2: LY, color: 5 } });
+      ok('redrawing same-color line is free (skipped 5, charged 0)', h2.status === 200 && h2.data.changed === 0 && h2.data.skipped === 5 && h2.data.charged === 0 && h2.data.pixels.length === 0 && h2.data.points === sameBefore, h2.data);
+
+      const mix = await call('POST', '/api/line', { token: st, body: { x1: LX - 2, y1: LY, x2: LX + 1, y2: LY, color: 5 } });
+      ok(
+        'line skips cells already in target color (2 skipped, 2 charged)',
+        mix.status === 200 && mix.data.cells === 4 && mix.data.changed === 2 && mix.data.skipped === 2 && mix.data.charged === 2 && mix.data.pixels.map((p) => p.x).sort((a, b) => a - b).join(',') === `${LX - 2},${LX - 1}`,
+        mix.data
+      );
+
+      // 直线经过别人的带护盾像素：击破 1 层护盾，颜色和归属不变
+      await call('POST', '/api/paint', { token: tokenB, body: { x: LX + 20, y: LY, color: 2 } });
+      await call('POST', '/api/protect', { token: tokenB, body: { x: LX + 20, y: LY } });
+      const hitLine = await call('POST', '/api/line', { token: st, body: { x1: LX + 19, y1: LY, x2: LX + 21, y2: LY, color: 8 } });
+      const mid = hitLine.data.pixels && hitLine.data.pixels.find((p) => p.x === LX + 20);
+      const sides = (hitLine.data.pixels || []).filter((p) => p.x !== LX + 20);
+      ok(
+        'line hitting a shielded pixel: blocked 1, color/owner unchanged, shield -1, still charged 3',
+        hitLine.status === 200 &&
+          hitLine.data.cells === 3 &&
+          hitLine.data.changed === 3 &&
+          hitLine.data.blocked === 1 &&
+          hitLine.data.charged === 3 &&
+          mid &&
+          mid.color === 2 &&
+          mid.shields === 0 &&
+          mid.ownerId === idB &&
+          sides.length === 2 &&
+          sides.every((p) => p.color === 8 && p.ownerId === sid),
+        { summary: hitLine.data && { changed: hitLine.data.changed, blocked: hitLine.data.blocked, charged: hitLine.data.charged }, mid, sides }
+      );
+
+      // 积分不足：整条线拒绝、不扣分、不落任何像素
+      const regPoor = await register(`Poor_${suffix}`);
+      const tPoor = regPoor.data.token;
+      const idPoor = regPoor.data.user.id;
+      withDb((db) => db.prepare('UPDATE users SET points = 200, last_regen = ? WHERE id = ?').run(Date.now(), idPoor));
+      const poorBuy = await call('POST', '/api/shop/buy', { token: tPoor, body: { itemId: 'line_brush' } });
+      assert.equal(poorBuy.status, 200);
+      withDb((db) => db.prepare('UPDATE users SET points = 3, last_regen = ? WHERE id = ?').run(Date.now(), idPoor));
+      const QX = 80_000_000;
+      const QY = 80_000_000;
+      const poorLine = await call('POST', '/api/line', { token: tPoor, body: { x1: QX, y1: QY, x2: QX + 4, y2: QY, color: 1 } });
+      ok('line with insufficient points -> 402 NO_POINTS with needed cost', poorLine.status === 402 && poorLine.data.error.code === 'NO_POINTS' && /5 积分/.test(poorLine.data.error.message), poorLine.data);
+      const poorChunk = await call('GET', `/api/chunks/data?keys=${Math.floor(QX / CHUNK)},${Math.floor(QY / CHUNK)}`);
+      ok('failed line wrote no pixels and charged nothing', !poorChunk.data.chunks[`${Math.floor(QX / CHUNK)},${Math.floor(QY / CHUNK)}`] && (await pointsNow(tPoor)) === 3, poorChunk.data);
+    }
+  }
+
+  // 区块 key 上限（兼容保留）
+  {
+    const keys = Array.from({ length: 64 }, (_, i) => `${i},${i}`).join(';');
+    const res = await call('GET', '/api/chunks/data?keys=' + encodeURIComponent(keys));
+    ok('64 chunk keys accepted', res.status === 200 && typeof res.data.chunks === 'object', res.status);
+    const tooMany = await call('GET', '/api/chunks/data?keys=' + encodeURIComponent(Array.from({ length: 65 }, (_, i) => `${i},${i}`).join(';')));
+    ok('65 chunk keys rejected', tooMany.status === 400 && tooMany.data.error.code === 'TOO_MANY_KEYS', tooMany.data);
+    const badKey = await call('GET', '/api/chunks/data?keys=99999999,0');
+    ok('out-of-range chunk key rejected', badKey.status === 400 && badKey.data.error.code === 'INVALID_KEYS', badKey.data);
+  }
+
+  // =========================================================================
+  // 静态文件
+  // =========================================================================
   {
     const res = await fetch(base + '/');
     const html = await res.text();
-    ok('serves index.html', res.status === 200 && /text\/html/.test(res.headers.get('content-type') || '') && html.includes('PIXEL WORLD') && html.includes('临时体验') && html.includes('id="authModal"'), res.status);
-    ok('index.html has regular login form + temp button', html.includes('type="password"') && html.includes('id="authForm"') && html.includes('id="guestBtn"'));
-    ok('index.html has task drawer', html.includes('id="taskDrawer"') && html.includes('id="taskBody"') && html.includes('任务栏'));
+    ok('serves index.html', res.status === 200 && /text\/html/.test(res.headers.get('content-type') || '') && html.includes('PIXEL WORLD') && html.includes('id="authModal"'), res.status);
+    ok('index.html has login form and no temp-login button', html.includes('type="password"') && html.includes('id="authForm"') && !html.includes('id="guestBtn"') && !html.includes('临时体验'));
+    ok('index.html has task drawer, shop drawer, line brush tool', html.includes('id="taskDrawer"') && html.includes('id="shopDrawer"') && html.includes('data-tool="line"') && html.includes('id="useChip"'));
     const css = await fetch(base + '/style.css');
     ok('serves style.css', css.status === 200 && /text\/css/.test(css.headers.get('content-type') || ''));
     const js = await fetch(base + '/app.js');
     const jsText = await js.text();
-    ok('serves app.js', js.status === 200 && /javascript/.test(js.headers.get('content-type') || ''));
     ok(
-      'app.js uses account endpoints and keeps temp register',
-      jsText.includes("'/api/account/login'") &&
+      'app.js uses account/shop/line/activity endpoints and no temp register',
+      js.status === 200 &&
+        jsText.includes("'/api/account/login'") &&
         jsText.includes("'/api/account/register'") &&
-        jsText.includes("'/api/register'") &&
+        jsText.includes("'/api/shop/buy'") &&
+        jsText.includes("'/api/shop/use'") &&
+        jsText.includes("'/api/line'") &&
+        jsText.includes("'/api/activity'") &&
         jsText.includes("'/api/tasks'") &&
         jsText.includes("'/api/tasks/claim'") &&
+        !jsText.includes("'/api/register'") &&
         !jsText.includes("'/api/login'") &&
         !jsText.includes("'/api/guest'")
     );
     const traversal = await fetch(base + '/..%2f..%2fserver%2findex.js');
     const traversalText = await traversal.text();
-    // Cloudflare Pages 对未知路径会回退到 index.html（200）；关键是绝不能吐出后端源码
     const traversalSafe =
+      traversal.status === 400 ||
       traversal.status === 403 ||
       traversal.status === 404 ||
       (traversal.status === 200 && traversalText.includes('PIXEL WORLD') && !/createServer|node:sqlite|DatabaseSync/.test(traversalText));

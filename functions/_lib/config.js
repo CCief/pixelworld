@@ -23,34 +23,107 @@ export const G = {
     { name: '米', hex: '#F2E8CF' },
   ],
 
-  TASKS: [
-    // 每日任务（北京时间 0 点重置）
-    { id: 'daily_checkin', category: 'daily', metric: 'checkin', target: 1, reward: 30, title: '每日签到', desc: '每天来看看画布，点一下就能领取' },
-    { id: 'daily_paint_5', category: 'daily', metric: 'daily_paint', target: 5, reward: 40, title: '每日落笔 ×5', desc: '今天累计落笔 5 次（绘制、改色或冲击护盾都算）' },
-    { id: 'daily_paint_20', category: 'daily', metric: 'daily_paint', target: 20, reward: 120, title: '每日落笔 ×20', desc: '今天累计落笔 20 次' },
-    { id: 'daily_shield_3', category: 'daily', metric: 'daily_shield', target: 3, reward: 40, title: '每日护盾 ×3', desc: '今天给自己的像素叠加 3 层护盾' },
-    { id: 'daily_take_1', category: 'daily', metric: 'daily_taken', target: 1, reward: 50, title: '每日占领 ×1', desc: '今天占领 1 个别人的无护盾像素' },
-    { id: 'daily_broke_1', category: 'daily', metric: 'daily_broke', target: 1, reward: 40, title: '每日破盾 ×1', desc: '今天击破 1 层别人的护盾' },
-    // 成就任务（永久一次）
-    { id: 'once_paint_1', category: 'once', metric: 'paint_total', target: 1, reward: 30, title: '初次落笔', desc: '在画布上落下第一个像素' },
-    { id: 'once_paint_10', category: 'once', metric: 'paint_total', target: 10, reward: 60, title: '找到手感', desc: '累计落笔 10 次' },
-    { id: 'once_paint_100', category: 'once', metric: 'paint_total', target: 100, reward: 200, title: '小画家', desc: '累计落笔 100 次' },
-    { id: 'once_paint_1000', category: 'once', metric: 'paint_total', target: 1000, reward: 1000, title: '像素大师', desc: '累计落笔 1000 次' },
-    { id: 'once_shield_1', category: 'once', metric: 'shields_added', target: 1, reward: 30, title: '护盾初体验', desc: '第一次给自己的像素加护盾' },
-    { id: 'once_shield_100', category: 'once', metric: 'shields_added', target: 100, reward: 300, title: '铜墙铁壁', desc: '累计叠加 100 层护盾' },
-    { id: 'once_take_10', category: 'once', metric: 'taken', target: 10, reward: 100, title: '攻城略地', desc: '累计占领 10 个别人的像素' },
-    { id: 'once_break_10', category: 'once', metric: 'broke', target: 10, reward: 100, title: '破盾专家', desc: '累计击破 10 层护盾' },
-    { id: 'once_colors_8', category: 'once', metric: 'colors', target: 8, reward: 80, title: '色彩收集者', desc: '用 8 种不同的颜色落笔' },
-    { id: 'once_colors_16', category: 'once', metric: 'colors', target: 16, reward: 300, title: '全色调色盘', desc: '用遍全部 16 种颜色落笔' },
+  // 连续签到递增奖励：第 1 天 +30，之后每天 +10，最高 +100
+  CHECKIN_BASE_REWARD: 30,
+  CHECKIN_REWARD_STEP: 10,
+  CHECKIN_MAX_REWARD: 100,
+
+  // 每日任务池（全部不消耗积分；每天按账号+日期确定性随机抽档）
+  DAILY_POOL: {
+    online: [
+      { target: 60, reward: 20 },
+      { target: 180, reward: 35 },
+      { target: 300, reward: 50 },
+      { target: 600, reward: 80 },
+    ],
+    regions: [
+      { target: 2, reward: 25 },
+      { target: 4, reward: 45 },
+      { target: 8, reward: 75 },
+      { target: 15, reward: 110 },
+    ],
+    inspect: [
+      { target: 5, reward: 15 },
+      { target: 15, reward: 30 },
+      { target: 40, reward: 55 },
+      { target: 80, reward: 90 },
+    ],
+    palette: [
+      { target: 3, reward: 15 },
+      { target: 6, reward: 30 },
+      { target: 10, reward: 50 },
+      { target: 16, reward: 80 },
+    ],
+  },
+
+  // 成就任务（永久一次，全部不消耗积分）
+  ACHIEVEMENTS: [
+    { id: 'once_checkin_1', metric: 'checkin_total', target: 1, reward: 30, title: '初来乍到', desc: '完成第一次每日签到' },
+    { id: 'once_checkin_10', metric: 'checkin_total', target: 10, reward: 80, title: '常客', desc: '累计签到 10 天' },
+    { id: 'once_checkin_50', metric: 'checkin_total', target: 50, reward: 300, title: '签到达人', desc: '累计签到 50 天' },
+    { id: 'once_streak_3', metric: 'max_streak', target: 3, reward: 60, title: '三日之约', desc: '连续签到 3 天' },
+    { id: 'once_streak_7', metric: 'max_streak', target: 7, reward: 150, title: '一周全勤', desc: '连续签到 7 天' },
+    { id: 'once_streak_30', metric: 'max_streak', target: 30, reward: 500, title: '月度铁人', desc: '连续签到 30 天' },
+    { id: 'once_online_10', metric: 'online_total', target: 600, reward: 30, unit: 'seconds', title: '驻足片刻', desc: '累计在线 10 分钟' },
+    { id: 'once_online_60', metric: 'online_total', target: 3600, reward: 100, unit: 'seconds', title: '沉浸其中', desc: '累计在线 1 小时' },
+    { id: 'once_online_600', metric: 'online_total', target: 36000, reward: 300, unit: 'seconds', title: '画布常客', desc: '累计在线 10 小时' },
+    { id: 'once_regions_10', metric: 'regions_total', target: 10, reward: 50, title: '初探边界', desc: '探索 10 个新区域' },
+    { id: 'once_regions_50', metric: 'regions_total', target: 50, reward: 150, title: '漫游者', desc: '探索 50 个新区域' },
+    { id: 'once_regions_200', metric: 'regions_total', target: 200, reward: 400, title: '像素探险家', desc: '探索 200 个新区域' },
+    { id: 'once_palette_8', metric: 'palette_total', target: 8, reward: 60, title: '色彩收集者', desc: '在调色盘切换过 8 种颜色' },
+    { id: 'once_palette_16', metric: 'palette_total', target: 16, reward: 200, title: '全色调色盘', desc: '在调色盘切换过全部 16 种颜色' },
+    { id: 'once_claims_10', metric: 'claims_total', target: 10, reward: 50, title: '收获满满', desc: '累计领取 10 次任务奖励' },
+    { id: 'once_claims_100', metric: 'claims_total', target: 100, reward: 300, title: '奖励猎人', desc: '累计领取 100 次任务奖励' },
   ],
+
+  // 商店道具
+  SHOP_ITEMS: [
+    {
+      id: 'shield',
+      name: '护盾',
+      price: 1,
+      kind: 'shield',
+      hits: 1,
+      repeatable: true,
+      desc: '可防护 1 次攻击。使用后给自己的像素 +1 层护盾，可叠加购买。',
+    },
+    {
+      id: 'thick_shield',
+      name: '厚护盾',
+      price: 98,
+      kind: 'shield',
+      hits: 100,
+      repeatable: true,
+      desc: '可防护 100 次攻击。使用后给自己的像素 +100 层护盾，可叠加购买。',
+    },
+    {
+      id: 'barrier',
+      name: '屏障',
+      price: 4750,
+      kind: 'barrier',
+      hits: 5000,
+      durationMs: 3_600_000,
+      repeatable: true,
+      desc: '可在 1 小时内防护 5000 次攻击。使用后给自己的像素加上屏障，1 小时后自动失效，可叠加购买。',
+    },
+    {
+      id: 'line_brush',
+      name: '线画笔',
+      price: 200,
+      kind: 'tool',
+      repeatable: false,
+      desc: '仅能购买一次。购买后在工具栏点击「线画笔」，在画布上点一个点再点另一个点，就能画出直线（带实时预览，支持斜线）。',
+    },
+  ],
+
+  MAX_LINE_PIXELS: 256,
+  REGION_SIZE: 1000,
 
   START_POINTS: 20,
   REGEN_INTERVAL_MS: 15_000,
   POINT_CAP: 50_000,
   PAINT_COST: 1,
   SHIELD_COST: 1,
-
-  TEMP_TTL_MS: 0, // 0 = 永不过期
 
   MAX_CHUNK_META: 20_000,
   MAX_CHUNK_KEYS: 64,

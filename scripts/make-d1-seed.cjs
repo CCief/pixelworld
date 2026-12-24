@@ -6,6 +6,7 @@
  *   node scripts/make-d1-seed.cjs [输出文件，默认 cloudflare/seed.sql]
  * 然后：npx wrangler d1 execute pixelworld-db --remote --file=cloudflare/seed.sql
  *
+ * 按每张表实际存在的列动态导出，兼容新旧本地库结构。
  * 输出文件含用户数据与会话哈希，已在 .gitignore 里，不要提交。
  */
 
@@ -33,73 +34,44 @@ function q(v) {
   return "CAST(X'" + buf.toString('hex') + "' AS TEXT)";
 }
 
-const lines = [];
-lines.push('-- PixelWorld D1 seed generated from ' + path.basename(dbFile) + ' at ' + new Date().toISOString());
 const hasTable = (name) =>
   !!db.prepare("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = ?").get(name);
-const hasColumn = (table, col) =>
-  db.prepare(`PRAGMA table_info(${table})`).all().some((r) => r.name === col);
-const hasPassword = hasColumn('users', 'password_hash');
-const hasTasks = hasTable('user_stats') && hasTable('user_daily') && hasTable('task_claims');
-lines.push(
-  'DELETE FROM pixels; DELETE FROM sessions; DELETE FROM users;' +
-    (hasTasks ? ' DELETE FROM task_claims; DELETE FROM user_daily; DELETE FROM user_stats;' : '')
-);
+const colsOf = (table) => db.prepare(`PRAGMA table_info(${table})`).all().map((r) => r.name);
 
-const users = db
-  .prepare(
-    `SELECT id, username, points, last_regen, created_at, expires_at${hasPassword ? ', password_hash' : ''} FROM users ORDER BY id`
-  )
-  .all();
-for (const u of users) {
-  lines.push(
-    `INSERT INTO users(id, username, points, last_regen, created_at, expires_at${hasPassword ? ', password_hash' : ''}) VALUES(${q(u.id)}, ${q(u.username)}, ${q(u.points)}, ${q(u.last_regen)}, ${q(u.created_at)}, ${q(u.expires_at)}${hasPassword ? ', ' + q(u.password_hash) : ''});`
-  );
-}
+const DATA_TABLES = ['pixels', 'sessions', 'users', 'task_claims', 'user_daily', 'user_stats', 'user_regions', 'inventory'];
+const tables = DATA_TABLES.filter(hasTable);
 
-const sessions = db.prepare('SELECT token_hash, user_id, created_at, expires_at FROM sessions').all();
-for (const s of sessions) {
-  lines.push(
-    `INSERT INTO sessions(token_hash, user_id, created_at, expires_at) VALUES(${q(s.token_hash)}, ${q(s.user_id)}, ${q(s.created_at)}, ${q(s.expires_at)});`
-  );
-}
+const lines = [];
+lines.push('-- PixelWorld D1 seed generated from ' + path.basename(dbFile) + ' at ' + new Date().toISOString());
+lines.push(tables.map((t) => `DELETE FROM ${t};`).join(' '));
 
-const pixels = db.prepare('SELECT x, y, cx, cy, color, owner_id, shields, updated_at, rev FROM pixels').all();
-for (const p of pixels) {
-  lines.push(
-    `INSERT INTO pixels(x, y, cx, cy, color, owner_id, shields, updated_at, rev) VALUES(${q(p.x)}, ${q(p.y)}, ${q(p.cx)}, ${q(p.cy)}, ${q(p.color)}, ${q(p.owner_id)}, ${q(p.shields)}, ${q(p.updated_at)}, ${q(p.rev)});`
-  );
-}
-
-if (hasTasks) {
-  for (const s of db.prepare('SELECT * FROM user_stats ORDER BY user_id').all()) {
+const counts = {};
+for (const table of tables) {
+  const cols = colsOf(table);
+  const order = cols.includes('id') ? 'id' : cols.includes('user_id') ? 'user_id' : cols[0];
+  const rows = db.prepare(`SELECT * FROM ${table} ORDER BY ${order}`).all();
+  counts[table] = rows.length;
+  for (const row of rows) {
     lines.push(
-      `INSERT INTO user_stats(user_id, paint_total, placed, painted, taken, broke, shields_added, color_mask, updated_at) VALUES(${q(s.user_id)}, ${q(s.paint_total)}, ${q(s.placed)}, ${q(s.painted)}, ${q(s.taken)}, ${q(s.broke)}, ${q(s.shields_added)}, ${q(s.color_mask)}, ${q(s.updated_at)});`
-    );
-  }
-  for (const d of db.prepare('SELECT * FROM user_daily ORDER BY user_id, day').all()) {
-    lines.push(
-      `INSERT INTO user_daily(user_id, day, paint, shields, taken, broke) VALUES(${q(d.user_id)}, ${q(d.day)}, ${q(d.paint)}, ${q(d.shields)}, ${q(d.taken)}, ${q(d.broke)});`
-    );
-  }
-  for (const c of db.prepare('SELECT * FROM task_claims ORDER BY user_id, task_id, day').all()) {
-    lines.push(
-      `INSERT INTO task_claims(user_id, task_id, day, reward, claimed_at) VALUES(${q(c.user_id)}, ${q(c.task_id)}, ${q(c.day)}, ${q(c.reward)}, ${q(c.claimed_at)});`
+      `INSERT INTO ${table}(${cols.join(', ')}) VALUES(${cols.map((c) => q(row[c])).join(', ')});`
     );
   }
 }
 
-const revRow = db.prepare("SELECT v FROM kv WHERE k = 'rev'").get();
+const revRow = hasTable('kv') ? db.prepare("SELECT v FROM kv WHERE k = 'rev'").get() : null;
 const rev = revRow ? String(revRow.v) : '0';
 lines.push(`UPDATE kv SET v = ${q(rev)} WHERE k = 'rev';`);
 lines.push(`INSERT OR IGNORE INTO kv(k, v) VALUES('rev', ${q(rev)});`);
 lines.push('DELETE FROM sqlite_sequence;');
-lines.push(`INSERT INTO sqlite_sequence(name, seq) SELECT 'users', COALESCE(MAX(id), 0) FROM users;`);
+lines.push("INSERT INTO sqlite_sequence(name, seq) SELECT 'users', COALESCE(MAX(id), 0) FROM users;");
 
 fs.mkdirSync(path.dirname(outFile), { recursive: true });
 fs.writeFileSync(outFile, lines.join('\n') + '\n', 'utf8');
 db.close();
 
 console.log(
-  `已导出 ${users.length} 个账号、${sessions.length} 个会话、${pixels.length} 个像素（rev=${rev}）→ ${outFile}`
+  `已导出 ${counts.users || 0} 个账号、${counts.sessions || 0} 个会话、${counts.pixels || 0} 个像素（rev=${rev}）→ ${outFile}`
+);
+console.log(
+  `其余表：user_stats ${counts.user_stats || 0}、user_daily ${counts.user_daily || 0}、task_claims ${counts.task_claims || 0}、user_regions ${counts.user_regions || 0}、inventory ${counts.inventory || 0}`
 );

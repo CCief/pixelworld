@@ -75,12 +75,13 @@
 
   const FALLBACK_META = {
     startPoints: 20,
-    tempTtlMs: 0,
     regenIntervalMs: 15000,
     pointCap: 50000,
     paintCost: 1,
     shieldCost: 1,
     worldSize: 100000000,
+    shopItems: [],
+    lineMaxPixels: 256,
   };
 
   // 由 /api/meta 填充
@@ -113,6 +114,12 @@
     loadedOnce: false,
     apiFailures: 0,
     tasks: null,
+
+    inventory: {},
+    shopItems: [],
+    activeItem: null,
+    lineStart: null,
+    buyingItem: null,
   };
 
   const canvas = $('canvas');
@@ -131,7 +138,6 @@
   let pendingCost = 0; // 已在界面上预扣、但后端还没确认的积分
   let mePromise = null;
   let confirmResolver = null;
-  let guestBusy = false;
   let claimingTask = null;
   let tasksLoading = false;
   let tasksRefreshTimer = null;
@@ -142,7 +148,7 @@
   // API / Toast
   // =========================================================================
 
-  async function api(path, { method = 'GET', body } = {}) {
+  async function api(path, { method = 'GET', body, keepalive = false } = {}) {
     const headers = {};
     if (body !== undefined) headers['Content-Type'] = 'application/json';
     if (state.token) headers.Authorization = 'Bearer ' + state.token;
@@ -152,6 +158,7 @@
         method,
         headers,
         body: body !== undefined ? JSON.stringify(body) : undefined,
+        keepalive,
       });
     } catch {
       const err = new Error('无法连接后端服务器，请检查网络或后端地址');
@@ -310,7 +317,7 @@
           const my = syOf(sp.y) + 1.5;
           ctx.fillStyle = 'rgba(3, 7, 15, 0.78)';
           ctx.fillRect(mx - 1, my - 1, markSize + 2, markSize + 2);
-          ctx.fillStyle = '#7dd3fc';
+          ctx.fillStyle = barrierActive(sp) ? '#fbbf24' : '#7dd3fc';
           ctx.fillRect(mx, my, markSize, markSize);
         }
       }
@@ -375,6 +382,11 @@
       }
     }
 
+    // 3.5) 线画笔预览：起点 → 当前鼠标位置
+    if (state.tool === 'line' && state.lineStart) {
+      drawLinePreview(sxOf, syOf, zoom);
+    }
+
     // 4) 视野内还没有任何像素时的提示
     if (state.loadedOnce && chunkMeta.size === 0 && !state.hover.inside) {
       ctx.fillStyle = 'rgba(148, 163, 184, 0.62)';
@@ -383,7 +395,7 @@
       ctx.textBaseline = 'middle';
       const tip = state.me
         ? '这片区域还是空的 —— 点击画布，落下第一颗像素'
-        : '这片区域还是空的 —— 登录或临时体验后点击画布，落下第一颗像素';
+        : '这片区域还是空的 —— 登录后点击画布，落下第一颗像素';
       ctx.fillText(tip, W / 2, H / 2 + 16);
       ctx.textAlign = 'left';
       ctx.textBaseline = 'alphabetic';
@@ -476,9 +488,125 @@
         c.fillStyle = col.hex;
         c.fillRect(px.x - ch.cx * CHUNK, px.y - ch.cy * CHUNK, 1, 1);
       }
-      if (px.shields > 0) shielded.push(px);
+      if (px.shields > 0 || barrierActive(px)) shielded.push(px);
     }
     ch.shielded = shielded;
+  }
+
+  function pixelFromDto(d) {
+    return {
+      x: d.x,
+      y: d.y,
+      color: d.color,
+      shields: d.shields || 0,
+      barrier: d.barrier || 0,
+      barrierExpires: d.barrierExpires || 0,
+      ownerId: d.ownerId,
+      ownerName: d.ownerName,
+    };
+  }
+
+  function pixelFromChunkRow(cx, cy, arr) {
+    return {
+      x: cx * CHUNK + arr[0],
+      y: cy * CHUNK + arr[1],
+      color: arr[2],
+      shields: arr[3],
+      barrier: arr[6] || 0,
+      barrierExpires: arr[7] || 0,
+      ownerId: arr[4],
+      ownerName: arr[5],
+    };
+  }
+
+  function lineCells(x1, y1, x2, y2) {
+    const cells = [];
+    const dx = Math.abs(x2 - x1);
+    const sx = x1 < x2 ? 1 : -1;
+    const dy = -Math.abs(y2 - y1);
+    const sy = y1 < y2 ? 1 : -1;
+    let err = dx + dy;
+    let x = x1;
+    let y = y1;
+    for (;;) {
+      cells.push([x, y]);
+      if (x === x2 && y === y2) break;
+      const e2 = 2 * err;
+      if (e2 >= dy) {
+        err += dy;
+        x += sx;
+      }
+      if (e2 <= dx) {
+        err += dx;
+        y += sy;
+      }
+    }
+    return cells;
+  }
+
+  function barrierActive(p, now = Date.now()) {
+    return !!p && (Number(p.barrier) || 0) > 0 && (Number(p.barrierExpires) || 0) > now;
+  }
+
+  function drawLineAnchor(px, py, zoom, color) {
+    const size = Math.max(zoom, 6);
+    ctx.lineWidth = 2.5;
+    ctx.strokeStyle = 'rgba(3, 7, 15, 0.82)';
+    ctx.strokeRect(px - 1, py - 1, size + 2, size + 2);
+    ctx.lineWidth = 1.4;
+    ctx.strokeStyle = color;
+    ctx.strokeRect(px, py, size, size);
+  }
+
+  function drawLinePreview(sxOf, syOf, zoom) {
+    const a = state.lineStart;
+    if (!a) return;
+    const hv = state.hover;
+    const hasEnd = hv.inside && hv.x !== null;
+    const bx = hasEnd ? hv.x : a.x;
+    const by = hasEnd ? hv.y : a.y;
+    const maxCells = state.meta ? state.meta.lineMaxPixels || 256 : 256;
+    const count = Math.max(Math.abs(bx - a.x), Math.abs(by - a.y)) + 1;
+    const ax = sxOf(a.x + 0.5);
+    const ay = syOf(a.y + 0.5);
+    const tx = sxOf(bx + 0.5);
+    const ty = syOf(by + 0.5);
+    ctx.save();
+    if (count > maxCells) {
+      ctx.strokeStyle = 'rgba(251, 113, 133, 0.95)';
+      ctx.lineWidth = 2.5;
+      ctx.setLineDash([7, 5]);
+      ctx.beginPath();
+      ctx.moveTo(ax, ay);
+      ctx.lineTo(tx, ty);
+      ctx.stroke();
+      ctx.restore();
+      drawLineAnchor(sxOf(a.x), syOf(a.y), zoom, '#fb7185');
+      return;
+    }
+    const cells = lineCells(a.x, a.y, bx, by);
+    const col = COLORS[state.selectedColor] || COLORS[0];
+    const meId = state.me ? state.me.id : -1;
+    for (const [cx, cy] of cells) {
+      const px = sxOf(cx);
+      const py = syOf(cy);
+      const p = getPixelAt(cx, cy);
+      if (p && p.color === state.selectedColor) {
+        ctx.fillStyle = 'rgba(148, 163, 184, 0.25)';
+        ctx.fillRect(px, py, zoom, zoom);
+      } else if (p && p.ownerId !== meId && (barrierActive(p) || p.shields > 0)) {
+        ctx.fillStyle = 'rgba(251, 191, 36, 0.6)';
+        ctx.fillRect(px, py, zoom, zoom);
+      } else {
+        ctx.globalAlpha = 0.62;
+        ctx.fillStyle = col.hex;
+        ctx.fillRect(px, py, zoom, zoom);
+        ctx.globalAlpha = 1;
+      }
+    }
+    drawLineAnchor(sxOf(a.x), syOf(a.y), zoom, '#ffffff');
+    if (hasEnd && (bx !== a.x || by !== a.y)) drawLineAnchor(sxOf(bx), syOf(by), zoom, '#5eead4');
+    ctx.restore();
   }
 
   function getPixelAt(x, y) {
@@ -499,14 +627,7 @@
     const ch = ensureChunk(cx, cy, rev);
     const lx = pixel.x - cx * CHUNK;
     const ly = pixel.y - cy * CHUNK;
-    ch.pixels.set(ly * CHUNK + lx, {
-      x: pixel.x,
-      y: pixel.y,
-      color: pixel.color,
-      shields: pixel.shields,
-      ownerId: pixel.ownerId,
-      ownerName: pixel.ownerName,
-    });
+    ch.pixels.set(ly * CHUNK + lx, pixelFromDto(pixel));
     ch.rev = rev;
     const prev = chunkMeta.get(key);
     if (prev) prev.rev = rev;
@@ -550,14 +671,7 @@
       for (const arr of data.pixels) {
         const lx = arr[0];
         const ly = arr[1];
-        ch.pixels.set(ly * CHUNK + lx, {
-          x: cx * CHUNK + lx,
-          y: cy * CHUNK + ly,
-          color: arr[2],
-          shields: arr[3],
-          ownerId: arr[4],
-          ownerName: arr[5],
-        });
+        ch.pixels.set(ly * CHUNK + lx, pixelFromChunkRow(cx, cy, arr));
       }
       ch.rev = data.rev;
       rebuildChunkCanvas(ch);
@@ -651,9 +765,16 @@
     state.points = 0;
     state.nextPointInMs = null;
     state.tasks = null;
+    state.inventory = {};
+    state.activeItem = null;
+    state.lineStart = null;
+    state.buyingItem = null;
     claimingTask = null;
     clearTimeout(tasksRefreshTimer);
     closeTasks();
+    closeShop();
+    resetActivityTracking();
+    setTool('paint');
     try {
       localStorage.removeItem('pw_token');
     } catch {
@@ -668,6 +789,11 @@
     state.regenIntervalMs = typeof user.regenIntervalMs === 'number' ? user.regenIntervalMs : 15000;
     state.nextPointInMs = typeof user.nextPointInMs === 'number' ? user.nextPointInMs : null;
     state.nextPointAt = performance.now();
+    state.inventory = user.inventory && typeof user.inventory === 'object' ? { ...user.inventory } : {};
+    if (state.activeItem && ownedQty(state.activeItem) <= 0) state.activeItem = null;
+    updateToolLocks();
+    syncUseChip();
+    renderShopIfOpen();
   }
 
   function currentRemainingMs() {
@@ -749,7 +875,7 @@
 
   function handleSessionLost(err) {
     if (!state.token) return;
-    const msg = (err && err.message) || '登录凭据已失效，请重新登录或临时体验';
+    const msg = (err && err.message) || '登录已失效，请重新登录';
     clearAuth();
     renderAuthArea();
     updateInspector();
@@ -762,12 +888,11 @@
     if (!area) return;
     area.replaceChildren();
     if (state.me) {
-      const regular = state.me.isTemp === false;
       const pill = h(
         'div',
         {
           class: 'points-pill',
-          title: `积分会随时间自动恢复（上限 ${formatInt(state.pointCap)}），可在任务栏领取任务奖励`,
+          title: `积分会随时间自动恢复（上限 ${formatInt(state.pointCap)}），可在任务栏领取任务奖励，在商店购买道具`,
         },
         h('span', { class: 'coin', 'aria-hidden': 'true' }),
         h('div', { class: 'points-main' }, h('span', { class: 'points-label' }, '积分'), h('strong', { id: 'pointsValue' }, String(state.points))),
@@ -775,10 +900,9 @@
       );
       const chip = h(
         'div',
-        { class: 'user-chip', title: regular ? '正式账号 · 可用昵称和密码在任意设备登录' : '临时账号 · 凭据只保存在当前浏览器' },
+        { class: 'user-chip', title: '账号 · 可用昵称和密码在任意设备登录' },
         h('span', { class: 'avatar', 'aria-hidden': 'true' }, (state.me.username || '?').slice(0, 1)),
-        h('span', { class: 'username' }, state.me.username),
-        h('span', { class: regular ? 'tag tag-regular' : 'tag' }, regular ? '正式' : '临时')
+        h('span', { class: 'username' }, state.me.username)
       );
       area.append(
         pill,
@@ -794,6 +918,7 @@
           '任务',
           h('span', { class: 'task-badge hidden', id: 'taskBadge' }, '0')
         ),
+        h('button', { class: 'btn btn-ghost', type: 'button', id: 'openShopBtn', title: '商店：用积分购买护盾、屏障、线画笔等道具', onclick: openShop }, '商店'),
         h('button', { class: 'btn btn-ghost help-btn', type: 'button', onclick: openHelp }, '玩法'),
         chip,
         h('button', { class: 'btn btn-ghost', type: 'button', onclick: logout }, '退出')
@@ -803,7 +928,6 @@
     } else {
       area.append(
         h('button', { class: 'btn btn-ghost help-btn', type: 'button', onclick: openHelp }, '玩法'),
-        h('button', { class: 'btn btn-ghost', type: 'button', id: 'headerGuestBtn', onclick: doGuest }, '临时体验'),
         h('button', { class: 'btn btn-primary', type: 'button', id: 'headerAuthBtn', onclick: () => openAuth('login') }, '登录 / 注册')
       );
     }
@@ -817,6 +941,7 @@
       /* ignore */
     }
     applyUser(res.user);
+    resetActivityTracking();
     closeModal($('authModal'));
     renderAuthArea();
     refreshTasks();
@@ -891,7 +1016,7 @@
       acceptAuth(
         res,
         isRegister
-          ? `正式账号「${res.user.username}」注册成功，赠送 ${startPoints} 积分！`
+          ? `账号「${res.user.username}」注册成功，赠送 ${startPoints} 积分！`
           : `欢迎回来，${res.user.username}！`
       );
     } catch (err) {
@@ -902,59 +1027,137 @@
     }
   }
 
-  async function doGuest() {
-    if (guestBusy) return;
-    guestBusy = true;
-    const btn = $('guestBtn');
-    if (btn) {
-      btn.disabled = true;
-      btn.textContent = '正在创建临时账号…';
-    }
-    try {
-      const res = await api('/api/register', { method: 'POST', body: { username: '' } });
-      const startPoints = state.meta ? state.meta.startPoints : 20;
-      acceptAuth(res, `临时账号「${res.user.username}」已就绪，赠送 ${startPoints} 积分！`);
-    } catch (err) {
-      const modal = $('authModal');
-      if (modal && !modal.classList.contains('hidden')) authFail(err && err.message ? err.message : '创建临时账号失败，请重试');
-      else toastError(err);
-    } finally {
-      guestBusy = false;
-      if (btn) {
-        btn.disabled = false;
-        btn.textContent = '临时体验（免注册，立即开画）';
-      }
-    }
-  }
-
   async function logout() {
-    const isTemp = !state.me || state.me.isTemp !== false;
-    const ok = await confirmAction(
-      isTemp
-        ? {
-            title: '退出这个临时账号？',
-            message:
-              '临时账号没有密码，登录凭据只保存在当前浏览器。\n退出后这个浏览器将无法再回到该账号，剩余积分也会一起失去（已画的像素仍留在画布上）。',
-            okText: '仍要退出',
-            cancelText: '取消',
-          }
-        : {
-            title: '退出登录？',
-            message: '退出后会回到未登录状态；像素、积分和护盾都保留在这个正式账号里，之后随时可以用昵称和密码重新登录。',
-            okText: '退出登录',
-            cancelText: '取消',
-          }
-    );
+    const ok = await confirmAction({
+      title: '退出登录？',
+      message: '退出后会回到未登录状态；像素、积分、道具和护盾都保留在这个账号里，之后随时可以用昵称和密码重新登录。',
+      okText: '退出登录',
+      cancelText: '取消',
+    });
     if (!ok) return;
     // 先清本地登录态并立即更新界面，注销请求在后台发出
     const req = api('/api/logout', { method: 'POST', body: {} }).catch(() => {});
     clearAuth();
-    closeTasks();
     renderAuthArea();
     updateInspector();
     requestDraw();
-    toast(isTemp ? '已退出，可随时重新登录或临时体验' : '已退出登录，欢迎随时回来', 'info', 2200);
+    toast('已退出登录，欢迎随时回来', 'info', 2200);
     void req;
+  }
+
+  // =========================================================================
+  // 免费活动上报（在线时长 / 探索新区域 / 观察像素 / 调色盘；全部不消耗积分）
+  // =========================================================================
+
+  const ACTIVITY_REPORT_SECONDS = 15;
+  const activity = {
+    day: '',
+    lastTickAt: 0,
+    pendingSeconds: 0,
+    inspected: new Set(),
+    paletteMask: 0,
+    sentInspected: 0,
+    sentPalette: 0,
+    sentRegion: '',
+    lastSentAt: 0,
+    sending: false,
+  };
+
+  function beijingDay() {
+    return new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+  }
+
+  function resetActivityTracking() {
+    activity.day = beijingDay();
+    activity.pendingSeconds = 0;
+    activity.inspected.clear();
+    activity.paletteMask = 0;
+    activity.sentInspected = 0;
+    activity.sentPalette = 0;
+    activity.sentRegion = '';
+    activity.lastSentAt = 0;
+    activity.lastTickAt = performance.now();
+  }
+
+  function myRegionKey() {
+    const size = state.meta && state.meta.regionSize ? state.meta.regionSize : 1000;
+    return Math.floor(state.view.cx / size) + ',' + Math.floor(state.view.cy / size);
+  }
+
+  function popcount16(mask) {
+    let n = 0;
+    let m = mask >>> 0;
+    while (m) {
+      m &= m - 1;
+      n++;
+    }
+    return n;
+  }
+
+  function activityDirty() {
+    if (activity.inspected.size > activity.sentInspected && activity.inspected.size >= 1) return true;
+    if (popcount16(activity.paletteMask) > activity.sentPalette) return true;
+    return false;
+  }
+
+  function reportActivity({ force = false, keepalive = false } = {}) {
+    if (!state.me || !state.token) return;
+    if (activity.day !== beijingDay()) resetActivityTracking();
+    const now = performance.now();
+    if (activity.sending && !keepalive) return;
+    const seconds = Math.floor(activity.pendingSeconds);
+    const region = myRegionKey();
+    const insp = Math.min(activity.inspected.size, 100000);
+    const paletteCount = popcount16(activity.paletteMask);
+    const regionChanged = state.loadedOnce && activity.sentRegion !== '' && region !== activity.sentRegion;
+    const timeDue = seconds >= ACTIVITY_REPORT_SECONDS;
+    const dirtyDue = activityDirty() && now - activity.lastSentAt >= 4000;
+    const hasSomething =
+      seconds > 0 || insp > activity.sentInspected || paletteCount > activity.sentPalette || region !== activity.sentRegion;
+    if (!force && !timeDue && !regionChanged && !dirtyDue) return;
+    if (!hasSomething && !force) return;
+
+    activity.sending = true;
+    activity.lastSentAt = now;
+    const payload = {
+      online: seconds,
+      cx: Math.round(state.view.cx * 100) / 100,
+      cy: Math.round(state.view.cy * 100) / 100,
+      inspected: insp,
+      paletteMask: activity.paletteMask >>> 0,
+    };
+    // 先本地记账：即使请求失败，下次也会带更大的累计值（服务端按累加 / max / OR 处理）
+    activity.pendingSeconds = Math.max(0, activity.pendingSeconds - seconds);
+    activity.sentRegion = region;
+    activity.sentInspected = Math.max(activity.sentInspected, insp);
+    activity.sentPalette = Math.max(activity.sentPalette, paletteCount);
+    const tokenUsed = state.token;
+    api('/api/activity', { method: 'POST', body: payload, keepalive })
+      .then((res) => {
+        if (state.token !== tokenUsed) return;
+        if (res && (res.newRegion || (res.day && res.day === activity.day))) scheduleTasksRefresh(500);
+      })
+      .catch(() => {})
+      .finally(() => {
+        activity.sending = false;
+      });
+  }
+
+  function tickActivity() {
+    if (!state.me || document.hidden) {
+      activity.lastTickAt = performance.now();
+      return;
+    }
+    if (activity.day !== beijingDay()) resetActivityTracking();
+    const now = performance.now();
+    const dt = Math.min(20, Math.max(0, (now - activity.lastTickAt) / 1000));
+    activity.lastTickAt = now;
+    activity.pendingSeconds = Math.min(60, activity.pendingSeconds + dt);
+    const region = myRegionKey();
+    const timeDue = activity.pendingSeconds >= ACTIVITY_REPORT_SECONDS;
+    const regionChanged = state.loadedOnce && activity.sentRegion !== '' && region !== activity.sentRegion;
+    const dirtyDue = activityDirty() && now - activity.lastSentAt >= 4000;
+    if (timeDue || regionChanged || dirtyDue) reportActivity();
   }
 
   // =========================================================================
@@ -1013,6 +1216,22 @@
     }, delay);
   }
 
+  function formatDuration(sec) {
+    const s = Math.max(0, Math.round(Number(sec) || 0));
+    if (s < 60) return s + ' 秒';
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    if (m < 60) return r ? `${m} 分 ${r} 秒` : `${m} 分钟`;
+    const h = Math.floor(m / 60);
+    const mm = m % 60;
+    return mm ? `${h} 小时 ${mm} 分` : `${h} 小时`;
+  }
+
+  function taskCountText(t) {
+    if (t.unit === 'seconds') return formatDuration(t.progress) + ' / ' + formatDuration(t.target);
+    return t.progress + '/' + t.target;
+  }
+
   function renderTaskItem(t) {
     const pct = t.target > 0 ? Math.min(100, Math.round((t.progress / t.target) * 100)) : 100;
     const cls =
@@ -1056,7 +1275,7 @@
           'div',
           { class: 'task-progress' },
           h('div', { class: 'task-bar', role: 'presentation' }, h('span', { style: 'width:' + pct + '%' })),
-          h('span', { class: 'task-count' }, t.progress + '/' + t.target)
+          h('span', { class: 'task-count' }, taskCountText(t))
         )
       ),
       btn
@@ -1069,7 +1288,7 @@
     const summary = $('taskSummary');
     if (!state.me) {
       if (summary) summary.textContent = '登录后即可查看任务与奖励';
-      body.replaceChildren(h('div', { class: 'task-empty' }, '登录或临时体验后，完成每日任务与成就任务就能领取积分奖励。'));
+      body.replaceChildren(h('div', { class: 'task-empty' }, '登录后，完成每日任务与成就任务就能领取积分奖励（所有任务都不需要消耗积分）。'));
       return;
     }
     if (!state.tasks) {
@@ -1084,11 +1303,16 @@
     if (summary) {
       summary.textContent =
         claimable > 0
-          ? `有 ${claimable} 个奖励可以领取 · 每日任务 0 点（北京时间）重置`
-          : '完成每日任务与成就任务，领取积分奖励';
+          ? `有 ${claimable} 个奖励可以领取 · 每日任务每天随机刷新（北京时间 0 点）`
+          : '完成每日任务与成就任务，领取积分奖励（都不用花积分）';
     }
     body.replaceChildren(
-      h('div', { class: 'task-section-title' }, '每日任务', h('span', null, '每日 0 点重置（北京时间）')),
+      h(
+        'div',
+        { class: 'task-section-title' },
+        '每日任务',
+        h('span', null, '随机刷新 · 每日 0 点重置（北京时间）')
+      ),
       ...daily.map(renderTaskItem),
       h(
         'div',
@@ -1115,6 +1339,197 @@
   function closeTasks() {
     const drawer = $('taskDrawer');
     if (drawer) drawer.classList.add('hidden');
+  }
+
+  // =========================================================================
+  // 商店与道具
+  // =========================================================================
+
+  function shopItemById(id) {
+    return (state.shopItems || []).find((it) => it.id === id) || null;
+  }
+
+  function ownedQty(id) {
+    return Math.max(0, Number(state.inventory && state.inventory[id]) || 0);
+  }
+
+  function lineBrushOwned() {
+    return ownedQty('line_brush') > 0;
+  }
+
+  function composeShopItem(it) {
+    const qty = ownedQty(it.id);
+    const isBuying = state.buyingItem === it.id;
+    let buyBtn;
+    if (!it.repeatable && qty > 0) {
+      buyBtn = h('button', { class: 'btn btn-small btn-ghost', type: 'button', disabled: true }, '已拥有');
+    } else {
+      buyBtn = h(
+        'button',
+        {
+          class: 'btn btn-small shop-buy ' + (state.points >= it.price ? 'btn-primary' : 'btn-ghost'),
+          type: 'button',
+          'data-buy-item': it.id,
+          disabled: isBuying || state.buyingItem !== null,
+          onclick: () => buyItem(it.id),
+        },
+        isBuying ? '购买中…' : `购买 · ${formatInt(it.price)} 积分`
+      );
+    }
+    let useBtn = null;
+    if (it.kind === 'tool') {
+      if (qty > 0) {
+        useBtn = h('button', { class: 'btn btn-small shop-use btn-ghost', type: 'button', onclick: startLineBrushFromShop }, '去使用');
+      }
+    } else if (qty > 0) {
+      useBtn = h('button', { class: 'btn btn-small shop-use', type: 'button', onclick: () => selectItemForUse(it.id) }, '使用');
+    }
+    const tags = [];
+    if (it.kind === 'shield') tags.push(`防护 ${formatInt(it.hits)} 次攻击`);
+    else if (it.kind === 'barrier') tags.push(`1 小时内防护 ${formatInt(it.hits)} 次攻击`);
+    else if (it.kind === 'tool') tags.push('永久解锁');
+    tags.push(it.repeatable === false ? '仅能购买一次' : '可叠加购买');
+    return h(
+      'div',
+      { class: 'shop-item' + (qty > 0 ? ' owned' : ''), 'data-shop-item': it.id },
+      h(
+        'div',
+        { class: 'shop-item-top' },
+        h(
+          'div',
+          { class: 'shop-name-wrap' },
+          h('span', { class: 'shop-name' }, it.name),
+          h('span', { class: 'shop-price' }, formatInt(it.price) + ' 积分')
+        ),
+        h('span', { class: 'shop-qty' + (qty > 0 ? '' : ' hidden') }, '持有 ×' + qty)
+      ),
+      h('div', { class: 'shop-desc' }, it.desc),
+      h('div', { class: 'shop-tags' }, ...tags.map((t) => h('span', { class: 'shop-tag' }, t))),
+      h('div', { class: 'shop-actions' }, buyBtn, useBtn)
+    );
+  }
+
+  function renderShop() {
+    const body = $('shopBody');
+    if (!body) return;
+    const summary = $('shopSummary');
+    if (!state.me) {
+      if (summary) summary.textContent = '登录后即可用积分购买道具';
+      body.replaceChildren(h('div', { class: 'task-empty' }, '登录后即可用积分购买道具。'));
+      return;
+    }
+    if (!state.shopItems.length) {
+      body.replaceChildren(h('div', { class: 'task-empty' }, '商店正在进货，稍后再来看看…'));
+      return;
+    }
+    if (summary) summary.textContent = `当前积分 ${formatInt(state.points)} · 道具使用不消耗积分`;
+    const stackables = state.shopItems.filter((it) => it.repeatable !== false);
+    const uniques = state.shopItems.filter((it) => it.repeatable === false);
+    body.replaceChildren(
+      h(
+        'div',
+        { class: 'shop-wallet' },
+        h('span', { class: 'coin', 'aria-hidden': 'true' }),
+        h('span', null, '可用积分 ', h('b', null, formatInt(state.points)))
+      ),
+      h('div', { class: 'task-section-title' }, '可叠加道具', h('span', null, '用积分购买，可重复堆叠')),
+      ...stackables.map(composeShopItem),
+      h('div', { class: 'task-section-title' }, '一次性道具', h('span', null, '永久解锁')),
+      ...uniques.map(composeShopItem),
+      h(
+        'p',
+        { class: 'shop-foot' },
+        '提示：护盾 / 厚护盾 / 屏障 点击「使用」后，再点击你自己的像素生效；购买的道具会一直保存在账号里。'
+      )
+    );
+  }
+
+  function renderShopIfOpen() {
+    const drawer = $('shopDrawer');
+    if (drawer && !drawer.classList.contains('hidden')) renderShop();
+  }
+
+  function openShop() {
+    if (!state.me) {
+      openAuth('login');
+      return;
+    }
+    closeTasks();
+    const drawer = $('shopDrawer');
+    if (!drawer) return;
+    drawer.classList.remove('hidden');
+    renderShop();
+  }
+
+  function closeShop() {
+    const drawer = $('shopDrawer');
+    if (drawer) drawer.classList.add('hidden');
+  }
+
+  function startLineBrushFromShop() {
+    if (!lineBrushOwned()) {
+      toast('先在商店购买线画笔（200 积分）', 'info');
+      return;
+    }
+    closeShop();
+    setTool('line');
+    toast('线画笔已就绪：在画布上依次点击两个点画出直线', 'success', 2400);
+  }
+
+  async function buyItem(itemId) {
+    if (!state.me) {
+      openAuth('login');
+      return;
+    }
+    const it = shopItemById(itemId);
+    if (!it || state.buyingItem) return;
+    if (state.points < it.price) {
+      toast(`积分不足，购买「${it.name}」需要 ${formatInt(it.price)} 积分`, 'warn', 2600);
+      return;
+    }
+    state.buyingItem = itemId;
+    renderShopIfOpen();
+    try {
+      const res = await api('/api/shop/buy', { method: 'POST', body: { itemId } });
+      state.inventory = res.inventory && typeof res.inventory === 'object' ? { ...res.inventory } : state.inventory;
+      applyPointsFromResponse(res, 0);
+      updateToolLocks();
+      syncUseChip();
+      toast(`已购买「${it.name}」×1（-${formatInt(it.price)} 积分）`, 'success', 2200);
+      if (itemId === 'line_brush') toast('线画笔已解锁：点击工具栏的「线画笔」开始画直线', 'info', 3000);
+    } catch (err) {
+      if (err && err.status === 401) handleSessionLost(err);
+      else toastError(err);
+      refreshMe();
+    } finally {
+      state.buyingItem = null;
+      renderShopIfOpen();
+    }
+  }
+
+  function selectItemForUse(itemId) {
+    if (!state.me) {
+      openAuth('login');
+      return;
+    }
+    const it = shopItemById(itemId);
+    if (!it || ownedQty(itemId) <= 0) {
+      toast('背包里没有这个道具，先去商店购买', 'info');
+      return;
+    }
+    closeShop();
+    setTool('protect', { keepItem: true });
+    state.activeItem = itemId;
+    syncUseChip();
+    updateInspector();
+    toast(`已选中「${it.name}」：点击你自己的像素使用（Esc 取消）`, 'info', 2600);
+  }
+
+  function clearActiveItem() {
+    if (!state.activeItem) return;
+    state.activeItem = null;
+    syncUseChip();
+    updateInspector();
   }
 
   async function claimTask(id) {
@@ -1208,14 +1623,18 @@
     if (!list) return;
     const m = state.meta || FALLBACK_META;
     const regenSec = Math.round(m.regenIntervalMs / 1000);
+    const maxLine = m.lineMaxPixels || 256;
     const items = [
-      `点右上角「登录 / 注册」可以注册 <b>正式账号</b>（昵称 + 密码），之后在任何设备都能用密码登录；也可以直接点「临时体验」一键创建<b>临时账号</b>（凭据只保存在当前浏览器）。两种账号都送 <b>${m.startPoints} 积分</b>，<b>永久有效、不会过期</b>。`,
+      `点右上角「登录 / 注册」注册账号（昵称 + 密码，送 <b>${m.startPoints} 积分</b>），之后在任何设备都能用昵称和密码登录；<b>永久有效、不会过期</b>。`,
       `积分自动恢复：每 <b>${regenSec} 秒 +1</b>，持有上限 <b>${formatInt(m.pointCap)}</b> 积分。离线时间也会累积，直到上限。`,
-      `任务栏：点右上角「任务」打开任务栏，完成每日任务与成就任务即可领取积分奖励；每日任务按北京时间 0 点重置。`,
+      `任务栏：点右上角「任务」打开。每日签到<b>连续奖励递增</b>（第 1 天 +30，之后每天 +10，最高 +100）；每日任务<b>每天随机刷新</b>（在线时长、探索新区域、观察像素、调色盘颜色），全部<b>不消耗积分</b>；成就任务同样只统计这些免费行为。每日任务按北京时间 0 点重置。`,
+      `商店：点右上角「商店」用积分购买道具（购买扣积分，<b>使用不扣积分</b>）：<b>护盾</b>（1 积分，防护 1 次）、<b>厚护盾</b>（98 积分，防护 100 次）、<b>屏障</b>（4750 积分，1 小时内防护 5000 次）、<b>线画笔</b>（200 积分，仅能购买一次）。`,
+      `道具使用：在商店点「使用」后，再点击<b>你自己的像素</b>生效；厚护盾一次 +100 层护盾；屏障 1 小时后自动失效，期间优先于护盾生效。`,
       `绘制 / 改色：点击任意像素消耗 <b>${m.paintCost} 积分</b>；如果目标颜色和当前一样，不扣分。`,
-      `占领：覆盖别人<b>没有护盾</b>的像素后，这个像素就归你了。`,
-      `护盾：给自己已有的像素加护盾，<b>${m.shieldCost} 积分 = 1 层</b>，可以无限叠加；给自己的像素改色时，护盾会保留。`,
-      `护盾阻挡：别人修改带护盾的像素时，会消耗对方 ${m.paintCost} 积分和该像素 <b>1 层护盾</b>，颜色不会改变；护盾耗尽后才能被覆盖。被覆盖后原护盾清零。`,
+      `占领：覆盖别人<b>没有护盾、没有屏障</b>的像素后，这个像素就归你了。`,
+      `护盾：给自己已有的像素加护盾，<b>${m.shieldCost} 积分 = 1 层</b>，可以无限叠加；给自己的像素改色时，护盾和屏障会保留。`,
+      `阻挡：别人修改带护盾的像素时，会消耗对方 ${m.paintCost} 积分和该像素 <b>1 层护盾</b>（屏障生效时改为消耗 1 次屏障防护），颜色不会改变；护盾耗尽后才能被覆盖。被覆盖后原护盾、屏障清零。`,
+      `线画笔：购买后在工具栏点击「线画笔」，在画布上依次点击两个点就能画出直线（支持斜线，带实时预览）；直线最长 <b>${maxLine} 格</b>，每格按绘制规则消耗 ${m.paintCost} 积分，已经是目标颜色的格子跳过不扣分。`,
       `画布大小：<b>${formatInt(m.worldSize)} × ${formatInt(m.worldSize)}</b>，坐标 0 ~ ${formatInt(m.worldSize - 1)}，共 16 种颜色。`,
     ];
     list.innerHTML = items.map((t) => '<li>' + t + '</li>').join('');
@@ -1225,12 +1644,17 @@
     const line = $('myStats');
     if (!line) return;
     if (!state.me) {
-      line.textContent = '尚未登录。点右上角「登录 / 注册」，或直接「临时体验」。';
+      line.textContent = '尚未登录。点右上角「登录 / 注册」。';
       return;
     }
     const s = state.me.stats || { pixels: 0, shields: 0 };
-    const kind = state.me.isTemp === false ? '正式账号（可用昵称和密码登录）' : '临时账号（仅当前浏览器有效）';
-    line.textContent = `我的数据：${s.pixels} 个像素 · ${s.shields} 层护盾 · ${kind}`;
+    const invParts = [];
+    for (const it of state.shopItems || []) {
+      const q = ownedQty(it.id);
+      if (q > 0) invParts.push(`${it.name}×${q}`);
+    }
+    line.textContent =
+      `我的数据：${s.pixels} 个像素 · ${s.shields} 层护盾` + (invParts.length ? ` · 道具：${invParts.join('、')}` : '');
   }
 
   function openHelp() {
@@ -1291,6 +1715,7 @@
       b.setAttribute('aria-label', `颜色：${c.name} ${c.hex}`);
       b.addEventListener('click', () => {
         state.selectedColor = i;
+        if (state.me) activity.paletteMask = (activity.paletteMask | (1 << i)) >>> 0;
         syncPalette();
       });
       paletteEl.appendChild(b);
@@ -1317,42 +1742,141 @@
     updateInspector();
   }
 
-  function setTool(tool) {
-    state.tool = tool === 'protect' ? 'protect' : 'paint';
+  function updateToolLocks() {
+    const owned = lineBrushOwned();
+    const btn = document.querySelector('.tool-btn[data-tool="line"]');
+    if (btn) {
+      btn.classList.toggle('locked', !owned);
+      btn.title = owned
+        ? '线画笔：依次点击两个点画出直线（带实时预览，支持斜线）'
+        : '线画笔：尚未购买，点击前往商店（200 积分）';
+    }
+    const label = $('lineToolLabel');
+    if (label) label.textContent = owned ? '直线' : '未购买';
+    if (state.tool === 'line' && !owned) {
+      state.tool = 'paint';
+      state.lineStart = null;
+      document.querySelectorAll('.tool-btn').forEach((b) => {
+        const on = b.dataset.tool === 'paint';
+        b.classList.toggle('active', on);
+        b.setAttribute('aria-selected', String(on));
+      });
+      canvas.dataset.tool = 'paint';
+      syncUseChip();
+      updateInspector();
+      requestDraw();
+    }
+  }
+
+  function syncUseChip() {
+    const chip = $('useChip');
+    const txt = $('useChipText');
+    if (!chip || !txt) return;
+    const it = state.activeItem && state.tool === 'protect' ? shopItemById(state.activeItem) : null;
+    const qty = it ? ownedQty(it.id) : 0;
+    if (!it || qty <= 0) {
+      chip.classList.add('hidden');
+      return;
+    }
+    txt.textContent = `正在使用：${it.name} ×${qty} · 点击自己的像素生效`;
+    chip.classList.remove('hidden');
+  }
+
+  function setTool(tool, opts = {}) {
+    const next = tool === 'protect' || tool === 'line' ? tool : 'paint';
+    if (next === 'line' && !lineBrushOwned()) {
+      if (tool === 'line') {
+        toast('线画笔尚未购买：在商店花 200 积分解锁后即可使用', 'info', 2600);
+        openShop();
+      }
+      return;
+    }
+    if (next !== 'protect' || !opts.keepItem) state.activeItem = null;
+    state.tool = next;
+    state.lineStart = null;
     document.querySelectorAll('.tool-btn').forEach((b) => {
       const on = b.dataset.tool === state.tool;
       b.classList.toggle('active', on);
       b.setAttribute('aria-selected', String(on));
     });
     canvas.dataset.tool = state.tool;
+    syncUseChip();
     updateInspector();
     requestDraw();
   }
 
   function toolHintText() {
-    const cost = state.meta
-      ? { paint: state.meta.paintCost, shield: state.meta.shieldCost }
-      : { paint: 1, shield: 1 };
+    const m = state.meta || FALLBACK_META;
+    const cost = { paint: m.paintCost || 1, shield: m.shieldCost || 1 };
     const hv = state.hover;
     const onPixel = hv.inside && hv.x !== null;
     const p = onPixel ? getPixelAt(hv.x, hv.y) : null;
+    const maxLine = m.lineMaxPixels || 256;
+
+    if (state.tool === 'line') {
+      if (!state.me) return '线画笔：登录并购买后可用';
+      const a = state.lineStart;
+      if (!a) {
+        return `线画笔：点击画布选择直线起点 · 最多 ${maxLine} 格 · 每格 ${cost.paint} 积分（已是目标颜色的格子不扣分）`;
+      }
+      if (!onPixel) return '线画笔：把鼠标移到终点位置预览直线 · Esc / 右键取消';
+      const bx = hv.x;
+      const by = hv.y;
+      const count = Math.max(Math.abs(bx - a.x), Math.abs(by - a.y)) + 1;
+      if (count > maxLine) return `这条直线 ${count} 格，超过上限 ${maxLine} 格，请缩短距离（Esc / 右键取消）`;
+      const cells = lineCells(a.x, a.y, bx, by);
+      const meId = state.me ? state.me.id : -1;
+      let need = 0;
+      let blocked = 0;
+      let skipped = 0;
+      for (const [cx, cy] of cells) {
+        const cp = getPixelAt(cx, cy);
+        if (cp && cp.color === state.selectedColor) {
+          skipped += 1;
+          continue;
+        }
+        need += 1;
+        if (cp && cp.ownerId !== meId && (barrierActive(cp) || cp.shields > 0)) blocked += 1;
+      }
+      if (need === 0) return `直线预览：${cells.length} 格都已是目标颜色，点击也不扣分（Esc / 右键取消）`;
+      return `直线预览：${cells.length} 格 · 消耗 ${need} 积分${skipped ? `（跳过 ${skipped} 格同色）` : ''}${
+        blocked ? ` · ${blocked} 格会击中护盾/屏障（颜色不变）` : ''
+      } · 再次点击绘制`;
+    }
 
     if (state.tool === 'protect') {
-      if (!state.me) return '护盾工具：登录或临时体验后，点击自己的像素加护盾（1 积分 / 层）';
-      if (!p) return onPixel ? '这里还没有像素，先用「绘制」工具涂一格' : '点击自己的像素加 1 层护盾（' + cost.shield + ' 积分 / 层）';
+      const active = state.activeItem ? shopItemById(state.activeItem) : null;
+      if (active) {
+        const qty = ownedQty(active.id);
+        if (!state.me) return '登录后使用道具';
+        if (qty <= 0) return `「${active.name}」已用完，可在商店继续购买（Esc 取消）`;
+        if (!onPixel) return `正在使用「${active.name}」×${qty}：点击自己的像素生效（Esc 取消）`;
+        if (!p) return '这里还没有像素，先用「绘制」工具涂一格';
+        if (p.ownerId !== state.me.id) return '只能给自己的像素使用道具';
+        if (active.kind === 'shield') {
+          return `点击使用「${active.name}」：这个像素 +${active.hits} 层护盾（当前 ${p.shields} 层，不消耗积分）`;
+        }
+        return `点击使用「${active.name}」：1 小时内防护 ${active.hits} 次攻击（当前持有 ${qty} 个，不消耗积分）`;
+      }
+      if (!state.me) return '护盾工具：登录后，点击自己的像素加护盾（1 积分 / 层）';
+      if (!p) {
+        return onPixel
+          ? '这里还没有像素，先用「绘制」工具涂一格'
+          : '点击自己的像素加 1 层护盾（' + cost.shield + ' 积分 / 层）';
+      }
       if (p.ownerId !== state.me.id) return '只能给自己的像素加护盾';
       return `点击加 1 层护盾（当前 ${p.shields} 层，消耗 ${cost.shield} 积分）`;
     }
 
-    if (!state.me) return '绘制工具：登录或临时体验后，点击画布落下像素（1 积分 / 格）';
+    if (!state.me) return '绘制工具：登录后，点击画布落下像素（1 积分 / 格）';
     if (!onPixel) return `点击画布绘制当前颜色（${cost.paint} 积分 / 格）· 拖动平移 · 滚轮缩放`;
     if (!p) return `空地 · 点击用当前颜色绘制（${cost.paint} 积分）`;
     if (p.ownerId === state.me.id) {
       if (p.color === state.selectedColor) return '这是你自己的像素，已经是所选颜色（点击不扣分）';
-      return p.shields > 0
-        ? `自己的像素 · 改色消耗 ${cost.paint} 积分，护盾保留`
-        : `自己的像素 · 改色消耗 ${cost.paint} 积分`;
+      const keep = [p.shields > 0 ? '护盾保留' : '', barrierActive(p) ? '屏障保留' : ''].filter(Boolean).join('、');
+      return `自己的像素 · 改色消耗 ${cost.paint} 积分${keep ? '，' + keep : ''}`;
     }
+    if (barrierActive(p)) return `屏障阻挡：点击将消耗 ${cost.paint} 积分，剩余防护次数 -1（颜色不变）`;
     if (p.shields > 0) return `护盾阻挡：点击将消耗 ${cost.paint} 积分并击破 1 层（颜色不变）`;
     if (p.color === state.selectedColor) return '已经是你想要的颜色了（点击不扣分）';
     return `无护盾 · 点击将覆盖并占领该像素（${cost.paint} 积分）`;
@@ -1384,6 +1908,7 @@
     const swatch = $('inspSwatch');
     const ownerEl = $('inspOwner');
     const shieldsEl = $('inspShields');
+    const barrierEl = $('inspBarrier');
     const coordsEl = $('inspCoords');
     const colorEl = $('inspColorText');
 
@@ -1396,6 +1921,10 @@
       ownerEl.classList.add('muted-owner');
       shieldsEl.classList.add('hidden');
       shieldsEl.textContent = '';
+      if (barrierEl) {
+        barrierEl.classList.add('hidden');
+        barrierEl.textContent = '';
+      }
       colorEl.textContent = '尚未涂色';
     } else {
       swatch.classList.remove('empty');
@@ -1408,6 +1937,16 @@
       } else {
         shieldsEl.classList.add('hidden');
         shieldsEl.textContent = '';
+      }
+      if (barrierEl) {
+        if (barrierActive(p)) {
+          const mins = Math.max(1, Math.ceil((p.barrierExpires - Date.now()) / 60000));
+          barrierEl.textContent = `屏障 ×${p.barrier} · 剩 ${mins} 分`;
+          barrierEl.classList.remove('hidden');
+        } else {
+          barrierEl.classList.add('hidden');
+          barrierEl.textContent = '';
+        }
       }
       const col = COLORS[p.color];
       colorEl.textContent = col ? `${col.name} ${col.hex}` : `颜色 ${p.color}`;
@@ -1434,6 +1973,7 @@
       state.me.nextPointInMs = state.nextPointInMs;
     }
     updatePointsUI();
+    renderShopIfOpen();
   }
 
   // 乐观更新：立即改本地缓存并重绘（不改区块 rev；等后端响应后再以权威数据覆盖）
@@ -1503,14 +2043,146 @@
 
   function handleCanvasClick(x, y) {
     if (!state.meta) return;
-    if (state.tool === 'protect') doProtect(x, y);
+    if (state.tool === 'line') handleLineClick(x, y);
+    else if (state.tool === 'protect') doProtect(x, y);
     else doPaint(x, y);
   }
+
+  // ---- 线画笔 ----
+
+  function handleLineClick(x, y) {
+    if (!state.me) {
+      openAuth('login');
+      return;
+    }
+    if (!lineBrushOwned()) {
+      toast('需要先在商店购买线画笔', 'warn');
+      setTool('paint');
+      return;
+    }
+    if (!state.lineStart) {
+      state.lineStart = { x, y };
+      updateInspector();
+      requestDraw();
+      return;
+    }
+    const a = state.lineStart;
+    if (a.x === x && a.y === y) {
+      // 再次点击起点：取消
+      state.lineStart = null;
+      updateInspector();
+      requestDraw();
+      return;
+    }
+    const maxLine = state.meta ? state.meta.lineMaxPixels || 256 : 256;
+    const count = Math.max(Math.abs(x - a.x), Math.abs(y - a.y)) + 1;
+    if (count > maxLine) {
+      toast(`这条直线 ${count} 格，超过上限 ${maxLine} 格，请缩短距离`, 'warn', 2600);
+      return;
+    }
+    state.lineStart = null;
+    drawLineFromTo(a.x, a.y, x, y);
+    updateInspector();
+    requestDraw();
+  }
+
+  function drawLineFromTo(x1, y1, x2, y2) {
+    if (!state.me) {
+      openAuth('login');
+      return;
+    }
+    const color = state.selectedColor;
+    const me = state.me;
+    const cells = lineCells(x1, y1, x2, y2);
+    const plan = [];
+    let cost = 0;
+    let blocked = 0;
+    for (const [cx, cy] of cells) {
+      const p = getPixelAt(cx, cy);
+      if (p && p.color === color) continue;
+      let optimistic;
+      if (!p) {
+        optimistic = { x: cx, y: cy, color, shields: 0, barrier: 0, barrierExpires: 0, ownerId: me.id, ownerName: me.username };
+      } else if (p.ownerId !== me.id && barrierActive(p)) {
+        optimistic = { ...p, barrier: p.barrier - 1 };
+        blocked += 1;
+      } else if (p.ownerId !== me.id && p.shields > 0) {
+        optimistic = { ...p, shields: p.shields - 1, barrier: 0, barrierExpires: 0 };
+        blocked += 1;
+      } else if (p.ownerId !== me.id) {
+        optimistic = { x: cx, y: cy, color, shields: 0, barrier: 0, barrierExpires: 0, ownerId: me.id, ownerName: me.username };
+      } else {
+        optimistic = { ...p, color };
+      }
+      plan.push({ x: cx, y: cy, optimistic });
+      cost += 1;
+    }
+    if (!plan.length) {
+      toast('这条线上的像素都已经是该颜色了（未扣积分）', 'info', 2000);
+      return;
+    }
+    const paintCost = state.meta ? state.meta.paintCost : 1;
+    const totalCost = cost * paintCost;
+    if (state.points < totalCost) {
+      toast(`积分不足：这条直线需要 ${totalCost} 积分，当前只有 ${state.points} 积分`, 'warn', 2800);
+      return;
+    }
+    const prevs = [];
+    for (const item of plan) {
+      prevs.push({ x: item.x, y: item.y, prev: writePixelLocal(item.x, item.y, item.optimistic) });
+    }
+    reserveOptimisticCost(totalCost);
+    updateInspector();
+    pendingWrites++;
+    const finished = () => {
+      pendingWrites = Math.max(0, pendingWrites - 1);
+      scheduleRefresh(60);
+    };
+    enqueueAction(async () => {
+      try {
+        const res = await api('/api/line', { method: 'POST', body: { x1, y1, x2, y2, color } });
+        const revs = res.chunkRevs || {};
+        for (const px of res.pixels || []) {
+          const k = Math.floor(px.x / CHUNK) + ',' + Math.floor(px.y / CHUNK);
+          applyPixelToCache(px, revs[k] !== undefined ? revs[k] : 1);
+        }
+        applyPointsFromResponse(res, totalCost);
+        updateInspector();
+        scheduleTasksRefresh();
+        if (res.changed > 0) {
+          toast(
+            `已画线：${res.changed} 格${res.skipped ? `（跳过 ${res.skipped} 格同色）` : ''}${
+              res.blocked ? `，${res.blocked} 格击中护盾/屏障` : ''
+            }（-${res.charged} 积分）`,
+            'success',
+            2400
+          );
+        } else {
+          toast('这条线上的像素都已经是该颜色了（未扣积分）', 'info', 2000);
+        }
+        scheduleRefresh(50);
+      } catch (err) {
+        for (let i = prevs.length - 1; i >= 0; i--) {
+          const it = prevs[i];
+          writePixelLocal(it.x, it.y, it.prev);
+        }
+        pendingCost = Math.max(0, pendingCost - totalCost);
+        state.points = Math.min(state.pointCap, state.points + totalCost);
+        updatePointsUI();
+        updateInspector();
+        requestDraw();
+        refreshMe();
+        throw err;
+      }
+    }).then(finished, finished);
+  }
+
+  // ---- 绘制 ----
 
   async function doPaint(x, y) {
     if (!state.me) {
       openAuth('login');
-      toast('先登录或临时体验，就能落下像素了', 'info');
+      toast('先登录，就能落下像素了', 'info');
       return;
     }
     const local = getPixelAt(x, y);
@@ -1518,11 +2190,18 @@
       toast('这个像素已经是该颜色了（未扣积分）', 'info', 1500);
       return;
     }
-    if (local && local.ownerId !== state.me.id && local.shields > 0) {
+    if (local && local.ownerId !== state.me.id && (barrierActive(local) || local.shields > 0)) {
       const cost = state.meta ? state.meta.paintCost : 1;
+      let message;
+      if (barrierActive(local)) {
+        const mins = Math.max(1, Math.ceil((local.barrierExpires - Date.now()) / 60000));
+        message = `它属于 ${local.ownerName}，屏障正在生效（剩余 ${local.barrier} 次防护，约 ${mins} 分钟后失效）。\n\n继续会消耗你 ${cost} 积分并消耗 1 次屏障防护，像素颜色不会改变。`;
+      } else {
+        message = `它属于 ${local.ownerName}，目前有 ${local.shields} 层护盾。\n\n继续会消耗你 ${cost} 积分并击破 1 层护盾，但像素颜色不会改变；护盾耗尽后才能覆盖。`;
+      }
       const ok = await confirmAction({
-        title: '这个像素有护盾',
-        message: `它属于 ${local.ownerName}，目前有 ${local.shields} 层护盾。\n\n继续会消耗你 ${cost} 积分并击破 1 层护盾，但像素颜色不会改变；护盾耗尽后才能覆盖。`,
+        title: barrierActive(local) ? '这个像素有屏障' : '这个像素有护盾',
+        message,
         okText: `消耗 ${cost} 积分冲击`,
         cancelText: '算了',
       });
@@ -1543,11 +2222,13 @@
     const me = state.me;
     let optimistic;
     if (!latest) {
-      optimistic = { x, y, color, shields: 0, ownerId: me.id, ownerName: me.username };
+      optimistic = { x, y, color, shields: 0, barrier: 0, barrierExpires: 0, ownerId: me.id, ownerName: me.username };
+    } else if (latest.ownerId !== me.id && barrierActive(latest)) {
+      optimistic = { ...latest, barrier: latest.barrier - 1 };
     } else if (latest.ownerId !== me.id && latest.shields > 0) {
-      optimistic = { ...latest, shields: latest.shields - 1 };
+      optimistic = { ...latest, shields: latest.shields - 1, barrier: 0, barrierExpires: 0 };
     } else if (latest.ownerId !== me.id) {
-      optimistic = { x, y, color, shields: 0, ownerId: me.id, ownerName: me.username };
+      optimistic = { x, y, color, shields: 0, barrier: 0, barrierExpires: 0, ownerId: me.id, ownerName: me.username };
     } else {
       optimistic = { ...latest, color };
     }
@@ -1568,7 +2249,11 @@
         } else if (res.type === 'painted') {
           toast((res.tookOver ? '已覆盖并占领该像素' : '已改色') + `（-${res.charged} 积分）`, 'success', 1400);
         } else if (res.type === 'blocked') {
-          toast(`护盾挡下了这次修改，剩余 ${res.pixel.shields} 层（-${res.charged} 积分）`, 'warn', 2400);
+          const msg =
+            res.blockedBy === 'barrier'
+              ? `屏障挡下了这次修改，剩余 ${res.pixel.barrier} 次防护（-${res.charged} 积分）`
+              : `护盾挡下了这次修改，剩余 ${res.pixel.shields} 层（-${res.charged} 积分）`;
+          toast(msg, 'warn', 2400);
         } else if (res.type === 'noop') {
           toast('这个像素已经是该颜色了（未扣积分）', 'info', 1400);
         }
@@ -1580,10 +2265,16 @@
     }).then(finished, finished);
   }
 
+  // ---- 护盾工具：使用商店道具 或 花积分加 1 层护盾 ----
+
   function doProtect(x, y) {
     if (!state.me) {
       openAuth('login');
-      toast('先登录或临时体验，才能加护盾', 'info');
+      toast('先登录，才能加护盾', 'info');
+      return;
+    }
+    if (state.activeItem) {
+      useItemOnPixel(state.activeItem, x, y);
       return;
     }
     const local = getPixelAt(x, y);
@@ -1616,6 +2307,86 @@
         scheduleRefresh(50);
       } catch (err) {
         rollbackOptimistic(x, y, prev, cost);
+        throw err;
+      }
+    }).then(finished, finished);
+  }
+
+  function useItemOnPixel(itemId, x, y) {
+    if (!state.me) {
+      openAuth('login');
+      return;
+    }
+    const it = shopItemById(itemId);
+    if (!it) {
+      clearActiveItem();
+      return;
+    }
+    const qty = ownedQty(itemId);
+    if (qty <= 0) {
+      toast(`「${it.name}」已经用完了，可在商店继续购买`, 'warn', 2400);
+      clearActiveItem();
+      return;
+    }
+    const local = getPixelAt(x, y);
+    if (!local) {
+      toast('这里还没有像素，先用「绘制」工具涂一格吧', 'info');
+      return;
+    }
+    if (local.ownerId !== state.me.id) {
+      toast('只能给自己的像素使用道具', 'warn');
+      return;
+    }
+    let optimistic;
+    if (it.kind === 'barrier') {
+      const now = Date.now();
+      const active = barrierActive(local, now) ? local.barrier : 0;
+      optimistic = { ...local, barrier: Math.min(50000, active + it.hits), barrierExpires: now + (it.durationMs || 3600000) };
+    } else {
+      optimistic = { ...local, shields: local.shields + it.hits };
+    }
+    const prev = writePixelLocal(x, y, optimistic);
+    state.inventory[itemId] = qty - 1;
+    if (state.inventory[itemId] <= 0) {
+      state.inventory[itemId] = 0;
+      state.activeItem = null;
+    }
+    syncUseChip();
+    updateToolLocks();
+    updateInspector();
+    renderShopIfOpen();
+    pendingWrites++;
+    const finished = () => {
+      pendingWrites = Math.max(0, pendingWrites - 1);
+      scheduleRefresh(60);
+    };
+    enqueueAction(async () => {
+      try {
+        const res = await api('/api/shop/use', { method: 'POST', body: { itemId, x, y } });
+        applyPixelToCache(res.pixel, res.chunkRev);
+        if (res.inventory && typeof res.inventory === 'object') state.inventory = { ...res.inventory };
+        applyPointsFromResponse(res, 0);
+        if (ownedQty(itemId) <= 0 && state.activeItem === itemId) state.activeItem = null;
+        syncUseChip();
+        updateToolLocks();
+        updateInspector();
+        renderShopIfOpen();
+        const left = ownedQty(itemId);
+        const base =
+          it.kind === 'barrier'
+            ? `已使用「屏障」：这个像素 1 小时内可防护 ${formatInt(res.pixel.barrier)} 次攻击`
+            : `已使用「${it.name}」：这个像素护盾 +${it.hits}（当前 ${res.pixel.shields} 层）`;
+        toast(base + (left > 0 ? ` · 剩余 ${left} 个` : ' · 已用完'), 'success', 2600);
+        scheduleRefresh(50);
+      } catch (err) {
+        writePixelLocal(x, y, prev);
+        state.inventory[itemId] = qty;
+        syncUseChip();
+        updateToolLocks();
+        updateInspector();
+        renderShopIfOpen();
+        requestDraw();
+        refreshMe();
         throw err;
       }
     }).then(finished, finished);
@@ -1658,6 +2429,7 @@
     }
     if (state.hover.inside && state.hover.x === wp.x && state.hover.y === wp.y) return;
     state.hover = { inside: true, x: wp.x, y: wp.y };
+    if (state.me && activity.inspected.size < 6000) activity.inspected.add(wp.x + ',' + wp.y);
     updateInspector();
   }
 
@@ -1754,11 +2526,14 @@
     CHUNK = meta.chunkSize;
     CHUNKS_PER_AXIS = meta.chunksPerAxis;
     COLORS = meta.colors;
+    state.shopItems = Array.isArray(meta.shopItems) ? meta.shopItems.slice() : [];
     state.selectedColor = 0;
     state.view.cx = WORLD / 2;
     state.view.cy = WORLD / 2;
     state.view.zoom = DEFAULT_ZOOM;
     state.loadedOnce = false;
+    updateToolLocks();
+    syncUseChip();
   }
 
   function parseCoordInput(raw) {
@@ -1785,6 +2560,7 @@
     updateHover();
     requestDraw();
     scheduleRefresh(0);
+    setTimeout(() => reportActivity(), 150);
     toast(`已跳转到 (${formatInt(x)}, ${formatInt(y)})`, 'info', 1600);
   }
 
@@ -1809,26 +2585,40 @@
       if (e.key !== 'Escape') return;
       const open = Array.from(document.querySelectorAll('.modal-backdrop:not(.hidden)')).pop();
       if (!open) {
+        if (state.lineStart) {
+          state.lineStart = null;
+          updateInspector();
+          requestDraw();
+          return;
+        }
+        if (state.tool === 'protect' && state.activeItem) {
+          clearActiveItem();
+          return;
+        }
         closeTasks();
+        closeShop();
         return;
       }
       if (open.id === 'confirmModal') resolveConfirm(false);
       else closeModal(open);
     });
 
-    // 登录 / 注册正式账号 + 临时体验
+    // 登录 / 注册
     document.querySelectorAll('#authModal [data-auth-tab]').forEach((tab) => {
       tab.addEventListener('click', () => setAuthMode(tab.dataset.authTab));
     });
     $('authForm').addEventListener('submit', onAuthSubmit);
-    $('guestBtn').addEventListener('click', doGuest);
 
     // 确认框
     $('confirmOk').addEventListener('click', () => resolveConfirm(true));
     $('confirmCancel').addEventListener('click', () => resolveConfirm(false));
 
-    // 任务栏
+    // 任务栏 / 商店
     $('taskClose').addEventListener('click', closeTasks);
+    $('shopClose').addEventListener('click', closeShop);
+    $('useChipCancel').addEventListener('click', () => {
+      clearActiveItem();
+    });
 
     // 坐标跳转
     $('jumpForm').addEventListener('submit', onJumpSubmit);
@@ -1869,7 +2659,14 @@
       requestDraw();
     });
     canvas.addEventListener('wheel', onWheel, { passive: false });
-    canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+    canvas.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      if (state.lineStart) {
+        state.lineStart = null;
+        updateInspector();
+        requestDraw();
+      }
+    });
 
     // 尺寸变化
     window.addEventListener('resize', () => {
@@ -1913,7 +2710,7 @@
       applyMeta(res.meta);
       if (res.sessionInvalid) {
         clearAuth();
-        toast('登录凭据已失效，请重新登录或临时体验', 'warn', 2600);
+        toast('登录已失效，请重新登录', 'warn', 2600);
       } else if (res.user) {
         applyUser(res.user);
         if (res.tasks) state.tasks = res.tasks;
@@ -1925,12 +2722,14 @@
       if (res.more) setTimeout(() => refreshView(), 80);
       state.loadedOnce = true;
       markApiOk();
+      resetActivityTracking();
       renderAuthArea();
       updateTaskBadge();
       renderTasks();
       renderRules();
       updateCostLabels();
       updateZoomLabel();
+      updateToolLocks();
       buildPalette();
       resizeCanvas();
       updateHover();
@@ -1946,8 +2745,12 @@
       if (!document.hidden) refreshView();
     }, POLL_MS);
     setInterval(tickPoints, 300);
+    setInterval(tickActivity, 2000);
     document.addEventListener('visibilitychange', () => {
-      if (document.hidden) return;
+      if (document.hidden) {
+        reportActivity({ force: true, keepalive: true });
+        return;
+      }
       scheduleRefresh(0);
       if (state.token) {
         refreshMe();

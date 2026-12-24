@@ -4,6 +4,8 @@ const G = require('./config');
 const { HttpError } = require('./errors');
 const { tx } = require('./db');
 
+const SHOP_MAP = new Map(G.SHOP_ITEMS.map((it) => [it.id, it]));
+
 // ---------------------------------------------------------------------------
 // 积分系统
 // ---------------------------------------------------------------------------
@@ -56,11 +58,22 @@ function publicUser(user, now) {
   return {
     id: user.id,
     username: user.username,
-    // 没有密码 = 临时账号（凭据只在本浏览器）；有密码 = 正式账号（任意设备可登录）
-    isTemp: !user.password_hash,
     createdAt: user.created_at,
     expiresAt: null, // 永久有效
     ...pointsState(user, now),
+  };
+}
+
+function publicItem(item) {
+  return {
+    id: item.id,
+    name: item.name,
+    price: item.price,
+    kind: item.kind,
+    desc: item.desc,
+    repeatable: item.repeatable !== false,
+    hits: item.hits || 1,
+    durationMs: item.durationMs || 0,
   };
 }
 
@@ -75,13 +88,23 @@ function getMeta() {
     pointCap: G.POINT_CAP,
     paintCost: G.PAINT_COST,
     shieldCost: G.SHIELD_COST,
-    tempTtlMs: G.TEMP_TTL_MS,
+    shopItems: G.SHOP_ITEMS.map(publicItem),
+    lineMaxPixels: G.MAX_LINE_PIXELS,
+    regionSize: G.REGION_SIZE,
     maxChunkKeys: G.MAX_CHUNK_KEYS,
   };
 }
 
+function loadInventory(db, userId) {
+  const out = {};
+  for (const r of db.prepare('SELECT item_id, qty FROM inventory WHERE user_id = ?').all(userId)) {
+    if (Number(r.qty) > 0) out[r.item_id] = Number(r.qty);
+  }
+  return out;
+}
+
 /**
- * /api/me 使用：结算积分 + 统计我的像素/护盾。
+ * /api/me 使用：结算积分 + 统计我的像素/护盾 + 背包。
  */
 function getMe(db, userId) {
   const now = Date.now();
@@ -94,82 +117,31 @@ function getMe(db, userId) {
   return {
     ...publicUser(user, now),
     stats: { pixels: Number(stats.pixels) || 0, shields: Number(stats.shields) || 0 },
+    inventory: loadInventory(db, userId),
   };
 }
 
 // ---------------------------------------------------------------------------
 // 任务系统
+//   全部任务都不需要消耗积分：
+//     - 每日签到（连续签到奖励递增）
+//     - 每日随机任务：在线时长 / 探索新区域 / 观察像素 / 调色盘颜色
+//     - 成就任务：签到、连续签到、累计在线、探索、调色、领取奖励次数
 // ---------------------------------------------------------------------------
 
 const TZ_OFFSET_MS = 8 * 60 * 60 * 1000; // 每日任务按北京时间 0 点重置
-const TASK_MAP = new Map(G.TASKS.map((t) => [t.id, t]));
 
 function dayKey(now) {
   return new Date(now + TZ_OFFSET_MS).toISOString().slice(0, 10);
 }
 
-function emptyStats(userId) {
-  return {
-    user_id: userId,
-    paint_total: 0,
-    placed: 0,
-    painted: 0,
-    taken: 0,
-    broke: 0,
-    shields_added: 0,
-    color_mask: 0,
-    updated_at: 0,
-  };
-}
-
-function loadStats(db, userId) {
-  return db.prepare('SELECT * FROM user_stats WHERE user_id = ?').get(userId) || emptyStats(userId);
-}
-
-function saveStats(db, stats, now) {
-  db.prepare(
-    `INSERT INTO user_stats(user_id, paint_total, placed, painted, taken, broke, shields_added, color_mask, updated_at)
-     VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(user_id) DO UPDATE SET
-       paint_total = excluded.paint_total,
-       placed = excluded.placed,
-       painted = excluded.painted,
-       taken = excluded.taken,
-       broke = excluded.broke,
-       shields_added = excluded.shields_added,
-       color_mask = excluded.color_mask,
-       updated_at = excluded.updated_at`
-  ).run(
-    stats.user_id,
-    stats.paint_total,
-    stats.placed,
-    stats.painted,
-    stats.taken,
-    stats.broke,
-    stats.shields_added,
-    stats.color_mask,
-    now
-  );
-}
-
-function emptyDaily(userId, day) {
-  return { user_id: userId, day, paint: 0, shields: 0, taken: 0, broke: 0 };
-}
-
-function loadDaily(db, userId, day) {
-  return db.prepare('SELECT * FROM user_daily WHERE user_id = ? AND day = ?').get(userId, day) || emptyDaily(userId, day);
-}
-
-function saveDaily(db, daily) {
-  db.prepare(
-    `INSERT INTO user_daily(user_id, day, paint, shields, taken, broke)
-     VALUES(?, ?, ?, ?, ?, ?)
-     ON CONFLICT(user_id, day) DO UPDATE SET
-       paint = excluded.paint,
-       shields = excluded.shields,
-       taken = excluded.taken,
-       broke = excluded.broke`
-  ).run(daily.user_id, daily.day, daily.paint, daily.shields, daily.taken, daily.broke);
+function hash32(str) {
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
 }
 
 function popcount(mask) {
@@ -182,61 +154,277 @@ function popcount(mask) {
   return n;
 }
 
+const DAILY_META = {
+  online: {
+    unit: 'seconds',
+    title: (t) => `每日在线 ${Math.round(t / 60)} 分钟`,
+    desc: (t) => `今天在画布停留累计 ${Math.round(t / 60)} 分钟（切到后台不计时，不需要消耗积分）`,
+  },
+  regions: {
+    unit: 'count',
+    title: (t) => `每日探索 ${t} 个新区域`,
+    desc: (t) => `今天把视野移动到 ${t} 个从未去过的新区域（平移或坐标跳转都算，不需要消耗积分）`,
+  },
+  inspect: {
+    unit: 'count',
+    title: (t) => `每日观察 ${t} 个像素`,
+    desc: (t) => `今天把鼠标移到 ${t} 个不同像素上查看信息（不需要消耗积分）`,
+  },
+  palette: {
+    unit: 'count',
+    title: (t) => `每日调色 ${t} 种颜色`,
+    desc: (t) => `今天在调色盘切换 ${t} 种不同的颜色（不需要落笔，不消耗积分）`,
+  },
+};
+
+function dailyDefsFor(userId, day) {
+  return Object.keys(G.DAILY_POOL).map((key) => {
+    const tiers = G.DAILY_POOL[key];
+    const tier = tiers[hash32(`${userId}:${day}:${key}`) % tiers.length];
+    const meta = DAILY_META[key];
+    return {
+      id: `${key}_${tier.target}`,
+      category: 'daily',
+      metric: `daily_${key}`,
+      target: tier.target,
+      reward: tier.reward,
+      title: meta.title(tier.target),
+      desc: meta.desc(tier.target),
+      unit: meta.unit,
+    };
+  });
+}
+
+function tasksFor(userId, day) {
+  return [
+    {
+      id: 'daily_checkin',
+      category: 'daily',
+      metric: 'checkin',
+      target: 1,
+      reward: G.CHECKIN_BASE_REWARD,
+      title: '每日签到',
+      desc: '',
+      unit: 'count',
+    },
+    ...dailyDefsFor(userId, day),
+    ...G.ACHIEVEMENTS.map((a) => ({ ...a, category: 'once', unit: a.unit || 'count' })),
+  ];
+}
+
+function emptyStats(userId) {
+  return {
+    user_id: userId,
+    paint_total: 0,
+    placed: 0,
+    painted: 0,
+    taken: 0,
+    broke: 0,
+    shields_added: 0,
+    color_mask: 0,
+    checkin_total: 0,
+    max_streak: 0,
+    online_total: 0,
+    regions_total: 0,
+    claims_total: 0,
+    palette_mask: 0,
+    checkin_streak: 0,
+    last_checkin_day: '',
+    updated_at: 0,
+  };
+}
+
+function loadStats(db, userId) {
+  return db.prepare('SELECT * FROM user_stats WHERE user_id = ?').get(userId) || emptyStats(userId);
+}
+
+function saveStats(db, stats, now) {
+  db.prepare(
+    `INSERT INTO user_stats(user_id, paint_total, placed, painted, taken, broke, shields_added, color_mask,
+                            checkin_total, max_streak, online_total, regions_total, claims_total, palette_mask,
+                            checkin_streak, last_checkin_day, updated_at)
+     VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(user_id) DO UPDATE SET
+       paint_total = excluded.paint_total,
+       placed = excluded.placed,
+       painted = excluded.painted,
+       taken = excluded.taken,
+       broke = excluded.broke,
+       shields_added = excluded.shields_added,
+       color_mask = excluded.color_mask,
+       checkin_total = excluded.checkin_total,
+       max_streak = excluded.max_streak,
+       online_total = excluded.online_total,
+       regions_total = excluded.regions_total,
+       claims_total = excluded.claims_total,
+       palette_mask = excluded.palette_mask,
+       checkin_streak = excluded.checkin_streak,
+       last_checkin_day = excluded.last_checkin_day,
+       updated_at = excluded.updated_at`
+  ).run(
+    stats.user_id,
+    Number(stats.paint_total) || 0,
+    Number(stats.placed) || 0,
+    Number(stats.painted) || 0,
+    Number(stats.taken) || 0,
+    Number(stats.broke) || 0,
+    Number(stats.shields_added) || 0,
+    Number(stats.color_mask) || 0,
+    Number(stats.checkin_total) || 0,
+    Number(stats.max_streak) || 0,
+    Number(stats.online_total) || 0,
+    Number(stats.regions_total) || 0,
+    Number(stats.claims_total) || 0,
+    Number(stats.palette_mask) || 0,
+    Number(stats.checkin_streak) || 0,
+    stats.last_checkin_day || '',
+    now
+  );
+}
+
+function emptyDaily(userId, day) {
+  return {
+    user_id: userId,
+    day,
+    paint: 0,
+    shields: 0,
+    taken: 0,
+    broke: 0,
+    online: 0,
+    regions: 0,
+    inspected: 0,
+    palette_mask: 0,
+  };
+}
+
+function loadDaily(db, userId, day) {
+  return db.prepare('SELECT * FROM user_daily WHERE user_id = ? AND day = ?').get(userId, day) || emptyDaily(userId, day);
+}
+
+function saveDaily(db, daily) {
+  db.prepare(
+    `INSERT INTO user_daily(user_id, day, paint, shields, taken, broke, online, regions, inspected, palette_mask)
+     VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(user_id, day) DO UPDATE SET
+       paint = excluded.paint,
+       shields = excluded.shields,
+       taken = excluded.taken,
+       broke = excluded.broke,
+       online = excluded.online,
+       regions = excluded.regions,
+       inspected = excluded.inspected,
+       palette_mask = excluded.palette_mask`
+  ).run(
+    daily.user_id,
+    daily.day,
+    Number(daily.paint) || 0,
+    Number(daily.shields) || 0,
+    Number(daily.taken) || 0,
+    Number(daily.broke) || 0,
+    Number(daily.online) || 0,
+    Number(daily.regions) || 0,
+    Number(daily.inspected) || 0,
+    Number(daily.palette_mask) || 0
+  );
+}
+
 function metricValue(metric, stats, daily) {
   switch (metric) {
     case 'checkin':
       return 1;
-    case 'daily_paint':
-      return Number(daily && daily.paint) || 0;
-    case 'daily_shield':
-      return Number(daily && daily.shields) || 0;
-    case 'daily_taken':
-      return Number(daily && daily.taken) || 0;
-    case 'daily_broke':
-      return Number(daily && daily.broke) || 0;
-    case 'paint_total':
-      return Number(stats.paint_total) || 0;
-    case 'shields_added':
-      return Number(stats.shields_added) || 0;
-    case 'taken':
-      return Number(stats.taken) || 0;
-    case 'broke':
-      return Number(stats.broke) || 0;
-    case 'colors':
-      return popcount(stats.color_mask);
+    case 'daily_online':
+      return Number(daily && daily.online) || 0;
+    case 'daily_regions':
+      return Number(daily && daily.regions) || 0;
+    case 'daily_inspect':
+      return Number(daily && daily.inspected) || 0;
+    case 'daily_palette':
+      return popcount(daily && daily.palette_mask);
+    case 'checkin_total':
+      return Number(stats.checkin_total) || 0;
+    case 'max_streak':
+      return Number(stats.max_streak) || 0;
+    case 'online_total':
+      return Number(stats.online_total) || 0;
+    case 'regions_total':
+      return Number(stats.regions_total) || 0;
+    case 'claims_total':
+      return Number(stats.claims_total) || 0;
+    case 'palette_total':
+      return popcount(stats.palette_mask);
     default:
       return 0;
   }
 }
 
-function publicTask(def, stats, daily, claimedDay, claimedOnce) {
-  const raw = metricValue(def.metric, stats, daily);
+function checkinReward(streak) {
+  return Math.min(
+    G.CHECKIN_MAX_REWARD,
+    G.CHECKIN_BASE_REWARD + G.CHECKIN_REWARD_STEP * Math.max(0, streak - 1)
+  );
+}
+
+function checkinInfo(stats, now, claimedToday) {
+  const today = dayKey(now);
+  const yesterday = dayKey(now - 86_400_000);
+  const last = stats.last_checkin_day || '';
+  const cur = Math.max(0, Number(stats.checkin_streak) || 0);
+  let streak;
+  if (claimedToday || last === today) streak = Math.max(1, cur);
+  else if (last === yesterday) streak = cur + 1;
+  else streak = 1;
+  const reward = checkinReward(streak);
+  const nextReward = checkinReward(streak + 1);
+  return { streak, reward, nextReward, claimedToday };
+}
+
+function publicTask(def, stats, daily, claimed, checkin) {
+  let raw;
+  let reward = def.reward;
+  let title = def.title;
+  let desc = def.desc;
+  let streak;
+  if (def.metric === 'checkin') {
+    raw = 1;
+    streak = checkin.streak;
+    reward = checkin.reward;
+    title = checkin.streak > 1 ? `每日签到 · 连续 ${checkin.streak} 天` : '每日签到';
+    desc = checkin.claimedToday
+      ? `今日已连续签到 ${checkin.streak} 天，明天签到可得 ${checkin.nextReward} 积分`
+      : `连续签到奖励递增：今天 +${checkin.reward}，明天 +${checkin.nextReward}（最高 +${G.CHECKIN_MAX_REWARD}）`;
+  } else {
+    raw = metricValue(def.metric, stats, daily);
+  }
   const done = raw >= def.target;
-  const claimed = def.category === 'daily' ? claimedDay.has(def.id) : claimedOnce.has(def.id);
-  return {
+  const isClaimed = claimed.has(def.id);
+  const out = {
     id: def.id,
     category: def.category,
-    title: def.title,
-    desc: def.desc,
+    title,
+    desc,
     target: def.target,
     progress: Math.min(raw, def.target),
-    reward: def.reward,
-    claimed,
-    claimable: done && !claimed,
+    reward,
+    unit: def.unit || 'count',
+    claimed: isClaimed,
+    claimable: done && !isClaimed,
   };
+  if (streak !== undefined) out.streak = streak;
+  return out;
 }
 
 function buildTaskList(db, userId, now, user) {
   const day = dayKey(now);
   const stats = loadStats(db, userId);
   const daily = loadDaily(db, userId, day);
-  const claimedDay = new Set(
-    db.prepare('SELECT task_id FROM task_claims WHERE user_id = ? AND day = ?').all(userId, day).map((r) => r.task_id)
+  const claimed = new Set(
+    db
+      .prepare("SELECT task_id FROM task_claims WHERE user_id = ? AND (day = ? OR day = '')")
+      .all(userId, day)
+      .map((r) => r.task_id)
   );
-  const claimedOnce = new Set(
-    db.prepare("SELECT task_id FROM task_claims WHERE user_id = ? AND day = ''").all(userId).map((r) => r.task_id)
-  );
-  const tasks = G.TASKS.map((def) => publicTask(def, stats, daily, claimedDay, claimedOnce));
+  const checkin = checkinInfo(stats, now, claimed.has('daily_checkin'));
+  const tasks = tasksFor(userId, day).map((def) => publicTask(def, stats, daily, claimed, checkin));
   return {
     day,
     serverTime: now,
@@ -254,39 +442,52 @@ function listTasks(db, userId, now = Date.now()) {
 }
 
 function claimTask(db, userId, taskId) {
-  const def = typeof taskId === 'string' ? TASK_MAP.get(taskId) : null;
-  if (!def) throw new HttpError(404, 'TASK_NOT_FOUND', '任务不存在');
-
   return tx(db, () => {
     const now = Date.now();
+    const today = dayKey(now);
+    const def = typeof taskId === 'string' ? tasksFor(userId, today).find((t) => t.id === taskId) : null;
+    if (!def) throw new HttpError(404, 'TASK_NOT_FOUND', '任务不存在');
+
     const user = loadUserById(db, userId);
     if (!user) throw new HttpError(401, 'UNAUTHORIZED', '请先登录');
     accruePoints(user, now);
 
-    const day = def.category === 'daily' ? dayKey(now) : '';
+    const claimDay = def.category === 'daily' ? today : '';
     const existing = db
       .prepare('SELECT 1 AS x FROM task_claims WHERE user_id = ? AND task_id = ? AND day = ?')
-      .get(userId, def.id, day);
+      .get(userId, def.id, claimDay);
     if (existing) throw new HttpError(409, 'ALREADY_CLAIMED', '这个奖励已经领取过了');
 
     const stats = loadStats(db, userId);
-    const daily = def.category === 'daily' ? loadDaily(db, userId, day) : null;
-    const raw = metricValue(def.metric, stats, daily || {});
+    const daily = loadDaily(db, userId, today);
+    const raw = metricValue(def.metric, stats, daily);
     if (raw < def.target) throw new HttpError(400, 'TASK_NOT_DONE', '任务还没完成，继续加油');
     if (user.points >= G.POINT_CAP) {
       throw new HttpError(400, 'POINTS_FULL', `积分已达上限 ${G.POINT_CAP}，先花掉一些再领取吧`);
     }
 
+    let reward = def.reward;
+    if (def.metric === 'checkin') {
+      const info = checkinInfo(stats, now, false);
+      reward = info.reward;
+      stats.checkin_streak = info.streak;
+      stats.last_checkin_day = today;
+      stats.checkin_total = (Number(stats.checkin_total) || 0) + 1;
+      stats.max_streak = Math.max(Number(stats.max_streak) || 0, info.streak);
+    }
+    stats.claims_total = (Number(stats.claims_total) || 0) + 1;
+
     const before = user.points;
-    const after = Math.min(G.POINT_CAP, before + def.reward);
+    const after = Math.min(G.POINT_CAP, before + reward);
     const gained = after - before;
     user.points = after;
     if (after >= G.POINT_CAP) user.last_regen = now;
     savePoints(db, user);
+    saveStats(db, stats, now);
     db.prepare('INSERT INTO task_claims(user_id, task_id, day, reward, claimed_at) VALUES(?, ?, ?, ?, ?)').run(
       userId,
       def.id,
-      day,
+      claimDay,
       gained,
       now
     );
@@ -294,11 +495,169 @@ function claimTask(db, userId, taskId) {
     const list = buildTaskList(db, userId, now, user);
     return {
       task: list.tasks.find((t) => t.id === def.id),
-      reward: def.reward,
+      reward,
       gained,
-      capped: gained < def.reward,
+      capped: gained < reward,
       ...pointsState(user, now),
       list,
+    };
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 活动上报（在线时长 / 探索区域 / 观察像素 / 调色盘；全部免费）
+// ---------------------------------------------------------------------------
+
+function clampInt(v, min, max) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return 0;
+  return Math.min(max, Math.max(min, Math.trunc(n)));
+}
+
+function regionKeyOf(cx, cy) {
+  return Math.floor(cx / G.REGION_SIZE) + ',' + Math.floor(cy / G.REGION_SIZE);
+}
+
+function touchActivity(db, userId, input) {
+  return tx(db, () => {
+    const now = Date.now();
+    const user = loadUserById(db, userId);
+    if (!user) throw new HttpError(401, 'UNAUTHORIZED', '请先登录');
+    const day = dayKey(now);
+    const online = clampInt(input.online, 0, 60);
+    const inspected = clampInt(input.inspected, 0, 100000);
+    const paletteMask = clampInt(input.paletteMask, 0, 0xffff);
+
+    const stats = loadStats(db, userId);
+    const daily = loadDaily(db, userId, day);
+    const sOnline = Number(stats.online_total) || 0;
+    const sMask = Number(stats.palette_mask) || 0;
+    const dOnline = Number(daily.online) || 0;
+    const dMask = Number(daily.palette_mask) || 0;
+    const dInspected = Number(daily.inspected) || 0;
+
+    stats.online_total = sOnline + online;
+    stats.palette_mask = sMask | paletteMask;
+    daily.online = dOnline + online;
+    daily.palette_mask = dMask | paletteMask;
+    daily.inspected = Math.max(dInspected, inspected);
+
+    let newRegion = false;
+    if (Number.isFinite(input.cx) && Number.isFinite(input.cy)) {
+      const cx = Math.min(Math.max(Number(input.cx), 0), G.WORLD_SIZE - 1);
+      const cy = Math.min(Math.max(Number(input.cy), 0), G.WORLD_SIZE - 1);
+      const region = regionKeyOf(cx, cy);
+      const info = db
+        .prepare('INSERT OR IGNORE INTO user_regions(user_id, region, day, created_at) VALUES(?, ?, ?, ?)')
+        .run(userId, region, day, now);
+      if (Number(info.changes) > 0) {
+        newRegion = true;
+        stats.regions_total = (Number(stats.regions_total) || 0) + 1;
+        daily.regions = (Number(daily.regions) || 0) + 1;
+      }
+    }
+    saveStats(db, stats, now);
+    saveDaily(db, daily);
+    return {
+      ok: true,
+      newRegion,
+      day,
+      daily: {
+        online: Number(daily.online) || 0,
+        regions: Number(daily.regions) || 0,
+        inspected: Number(daily.inspected) || 0,
+        palette: popcount(daily.palette_mask),
+      },
+    };
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 商店
+// ---------------------------------------------------------------------------
+
+function buyItem(db, userId, itemId) {
+  const item = typeof itemId === 'string' ? SHOP_MAP.get(itemId) : null;
+  if (!item) throw new HttpError(404, 'ITEM_NOT_FOUND', '道具不存在');
+  return tx(db, () => {
+    const now = Date.now();
+    const user = loadUserById(db, userId);
+    if (!user) throw new HttpError(401, 'UNAUTHORIZED', '请先登录');
+    accruePoints(user, now);
+    const row = db.prepare('SELECT qty FROM inventory WHERE user_id = ? AND item_id = ?').get(userId, item.id);
+    const had = row ? Number(row.qty) || 0 : 0;
+    if (!item.repeatable && had > 0) {
+      throw new HttpError(409, 'ALREADY_OWNED', '这个道具只能购买一次，你已经拥有了');
+    }
+    chargePoints(user, item.price, now);
+    const qty = had + 1;
+    db.prepare(
+      `INSERT INTO inventory(user_id, item_id, qty, updated_at) VALUES(?, ?, ?, ?)
+       ON CONFLICT(user_id, item_id) DO UPDATE SET qty = excluded.qty, updated_at = excluded.updated_at`
+    ).run(userId, item.id, qty, now);
+    savePoints(db, user);
+    return {
+      item: publicItem(item),
+      qty,
+      inventory: loadInventory(db, userId),
+      ...pointsState(user, now),
+    };
+  });
+}
+
+function useItem(db, userId, itemId, x, y) {
+  const item = typeof itemId === 'string' ? SHOP_MAP.get(itemId) : null;
+  if (!item) throw new HttpError(404, 'ITEM_NOT_FOUND', '道具不存在');
+  if (item.kind === 'tool') throw new HttpError(400, 'NOT_USABLE', '这个道具在工具栏中使用，不需要点像素');
+  validatePixelCoords(x, y);
+  return tx(db, () => {
+    const now = Date.now();
+    const user = loadUserById(db, userId);
+    if (!user) throw new HttpError(401, 'UNAUTHORIZED', '请先登录');
+    accruePoints(user, now);
+
+    const inv = db.prepare('SELECT qty FROM inventory WHERE user_id = ? AND item_id = ?').get(userId, item.id);
+    const qty = inv ? Number(inv.qty) || 0 : 0;
+    if (qty <= 0) throw new HttpError(400, 'NO_ITEM', `背包里没有「${item.name}」，先去商店购买`);
+    const existing = db.prepare('SELECT * FROM pixels WHERE x = ? AND y = ?').get(x, y);
+    if (!existing) throw new HttpError(400, 'NOT_PAINTED', '这里还没有像素，先绘制一个再使用道具吧');
+    if (existing.owner_id !== userId) throw new HttpError(403, 'NOT_OWNER', '只能给自己的像素使用道具');
+
+    let shields = Number(existing.shields) || 0;
+    let barrier = Number(existing.barrier) || 0;
+    let barrierExpires = Number(existing.barrier_expires) || 0;
+    if (item.kind === 'shield') {
+      shields += item.hits;
+    } else {
+      const active = barrier > 0 && barrierExpires > now ? barrier : 0;
+      barrier = Math.min(50000, active + item.hits);
+      barrierExpires = now + item.durationMs;
+    }
+    const rev = bumpRev(db);
+    db.prepare(
+      'UPDATE pixels SET shields = ?, barrier = ?, barrier_expires = ?, updated_at = ?, rev = ? WHERE x = ? AND y = ?'
+    ).run(shields, barrier, barrierExpires, now, rev, x, y);
+    db.prepare('UPDATE inventory SET qty = ?, updated_at = ? WHERE user_id = ? AND item_id = ?').run(
+      qty - 1,
+      now,
+      userId,
+      item.id
+    );
+    savePoints(db, user);
+    if (item.kind === 'shield') {
+      const stats = loadStats(db, userId);
+      stats.shields_added = (Number(stats.shields_added) || 0) + item.hits;
+      saveStats(db, stats, now);
+    }
+    return {
+      type: 'item_used',
+      itemId: item.id,
+      item: publicItem(item),
+      used: 1,
+      pixel: fetchPixelDto(db, x, y),
+      chunkRev: rev,
+      inventory: loadInventory(db, userId),
+      ...pointsState(user, now),
     };
   });
 }
@@ -309,7 +668,7 @@ function claimTask(db, userId, taskId) {
 
 function bumpRev(db) {
   const row = db.prepare("SELECT v FROM kv WHERE k = 'rev'").get();
-  const next = Number(row.v) + 1;
+  const next = (Number(row.v) || 0) + 1;
   db.prepare("UPDATE kv SET v = ? WHERE k = 'rev'").run(String(next));
   return next;
 }
@@ -327,12 +686,21 @@ function validatePixelCoords(x, y) {
   }
 }
 
-function pixelDto(row) {
+function activeBarrier(row, now) {
+  const b = Number(row.barrier) || 0;
+  const exp = Number(row.barrier_expires) || 0;
+  return b > 0 && exp > now ? b : 0;
+}
+
+function pixelDto(row, now = Date.now()) {
+  const barrier = activeBarrier(row, now);
   return {
     x: row.x,
     y: row.y,
     color: row.color,
     shields: row.shields,
+    barrier,
+    barrierExpires: barrier ? Number(row.barrier_expires) : 0,
     ownerId: row.owner_id,
     ownerName: row.owner_name,
   };
@@ -341,7 +709,7 @@ function pixelDto(row) {
 function fetchPixelDto(db, x, y) {
   const row = db
     .prepare(
-      `SELECT p.x, p.y, p.color, p.shields, p.owner_id, u.username AS owner_name
+      `SELECT p.x, p.y, p.color, p.shields, p.barrier, p.barrier_expires, p.owner_id, u.username AS owner_name
        FROM pixels p JOIN users u ON u.id = p.owner_id
        WHERE p.x = ? AND p.y = ?`
     )
@@ -357,12 +725,69 @@ function currentChunkRev(db, x, y) {
 }
 
 /**
- * 绘制像素。规则：
- *  - 空像素：花 PAINT_COST 积分落笔，归你，护盾 0。
- *  - 已经是目标颜色：不扣分、无变化（noop）。
- *  - 别人的像素且有护盾：花 PAINT_COST 积分击破 1 层护盾，颜色不变（blocked）。
- *  - 自己的像素：花 PAINT_COST 积分改色，护盾保留。
- *  - 别人的无护盾像素：花 PAINT_COST 积分覆盖，像素归你（原护盾本来就是 0）。
+ * 一次落笔的状态转移（不改库）。同色返回 null（noop，不扣分）。
+ * 规则：
+ *  - 空像素 → placed（归你，护盾 0）
+ *  - 别人的像素且屏障生效 → blocked（屏障剩余次数 -1，颜色不变）
+ *  - 别人的像素且有护盾 → blocked（1 层护盾被击破，颜色不变）
+ *  - 别人的无护盾像素 → painted + tookOver（归你）
+ *  - 自己的像素 → painted（护盾/屏障保留）
+ */
+function paintTransition(existing, userId, color, now) {
+  if (existing && existing.color === color) return null;
+  const active = existing ? activeBarrier(existing, now) : 0;
+  if (!existing) {
+    return { type: 'placed', shields: 0, barrier: 0, barrierExpires: 0, tookOver: false, blockedBy: null };
+  }
+  if (existing.owner_id !== userId && active > 0) {
+    return {
+      type: 'blocked',
+      shields: Number(existing.shields) || 0,
+      barrier: active - 1,
+      barrierExpires: Number(existing.barrier_expires) || 0,
+      tookOver: false,
+      blockedBy: 'barrier',
+    };
+  }
+  if (existing.owner_id !== userId && (Number(existing.shields) || 0) > 0) {
+    return {
+      type: 'blocked',
+      shields: (Number(existing.shields) || 0) - 1,
+      barrier: 0,
+      barrierExpires: 0,
+      tookOver: false,
+      blockedBy: 'shield',
+    };
+  }
+  if (existing.owner_id !== userId) {
+    return { type: 'painted', shields: 0, barrier: 0, barrierExpires: 0, tookOver: true, blockedBy: null };
+  }
+  return {
+    type: 'painted',
+    shields: Number(existing.shields) || 0,
+    barrier: active,
+    barrierExpires: active ? Number(existing.barrier_expires) || 0 : 0,
+    tookOver: false,
+    blockedBy: null,
+  };
+}
+
+function applyPaintStats(stats, daily, tr, color) {
+  stats.paint_total += 1;
+  if (tr.type === 'placed') stats.placed += 1;
+  else if (tr.type === 'painted') stats.painted += 1;
+  if (tr.type === 'blocked') stats.broke += 1;
+  if (tr.tookOver) stats.taken += 1;
+  if (tr.type === 'placed' || tr.type === 'painted') {
+    stats.color_mask = (Number(stats.color_mask) || 0) | (1 << color);
+  }
+  daily.paint += 1;
+  if (tr.type === 'blocked') daily.broke += 1;
+  if (tr.tookOver) daily.taken += 1;
+}
+
+/**
+ * 绘制像素（消耗 PAINT_COST 积分）。
  */
 function paintPixel(db, userId, x, y, color) {
   validatePixelCoords(x, y);
@@ -377,9 +802,9 @@ function paintPixel(db, userId, x, y, color) {
 
     const accrued = accruePoints(user, now);
     const existing = db.prepare('SELECT * FROM pixels WHERE x = ? AND y = ?').get(x, y);
+    const tr = paintTransition(existing, userId, color, now);
 
-    // 同色：不扣分、不改归属（也避免误触打掉别人的护盾）
-    if (existing && existing.color === color) {
+    if (!tr) {
       if (accrued) savePoints(db, user);
       return {
         type: 'noop',
@@ -392,71 +817,38 @@ function paintPixel(db, userId, x, y, color) {
     }
 
     chargePoints(user, G.PAINT_COST, now);
-
-    let type;
-    let shields;
-    let tookOver = false;
-    if (!existing) {
-      type = 'placed';
-      shields = 0;
-    } else if (existing.owner_id !== userId && existing.shields > 0) {
-      type = 'blocked';
-      shields = existing.shields - 1;
-    } else if (existing.owner_id !== userId) {
-      type = 'painted';
-      shields = 0;
-      tookOver = true;
-    } else {
-      type = 'painted';
-      shields = existing.shields;
-    }
-
     const rev = bumpRev(db);
     const cx = Math.floor(x / G.CHUNK_SIZE);
     const cy = Math.floor(y / G.CHUNK_SIZE);
 
-    if (type === 'placed') {
+    if (tr.type === 'placed') {
       db.prepare(
-        'INSERT INTO pixels(x, y, cx, cy, color, owner_id, shields, updated_at, rev) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)'
-      ).run(x, y, cx, cy, color, userId, 0, now, rev);
-    } else if (type === 'blocked') {
-      db.prepare('UPDATE pixels SET shields = ?, updated_at = ?, rev = ? WHERE x = ? AND y = ?').run(
-        shields,
-        now,
-        rev,
-        x,
-        y
-      );
+        `INSERT INTO pixels(x, y, cx, cy, color, owner_id, shields, barrier, barrier_expires, updated_at, rev)
+         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(x, y, cx, cy, color, userId, 0, 0, 0, now, rev);
+    } else if (tr.type === 'blocked') {
+      db.prepare(
+        'UPDATE pixels SET shields = ?, barrier = ?, barrier_expires = ?, updated_at = ?, rev = ? WHERE x = ? AND y = ?'
+      ).run(tr.shields, tr.barrier, tr.barrierExpires, now, rev, x, y);
     } else {
       db.prepare(
-        'UPDATE pixels SET color = ?, owner_id = ?, shields = ?, updated_at = ?, rev = ? WHERE x = ? AND y = ?'
-      ).run(color, userId, shields, now, rev, x, y);
+        `UPDATE pixels SET color = ?, owner_id = ?, shields = ?, barrier = ?, barrier_expires = ?, updated_at = ?, rev = ?
+         WHERE x = ? AND y = ?`
+      ).run(color, userId, tr.shields, tr.barrier, tr.barrierExpires, now, rev, x, y);
     }
 
     savePoints(db, user);
-
-    // 任务统计：落笔次数、占领、破盾、用过的颜色
     const stats = loadStats(db, userId);
-    stats.paint_total += 1;
-    if (type === 'placed') stats.placed += 1;
-    else if (type === 'painted') stats.painted += 1;
-    if (type === 'blocked') stats.broke += 1;
-    if (tookOver) stats.taken += 1;
-    if (type === 'placed' || type === 'painted') {
-      stats.color_mask = (Number(stats.color_mask) || 0) | (1 << color);
-    }
-    saveStats(db, stats, now);
-
     const daily = loadDaily(db, userId, dayKey(now));
-    daily.paint += 1;
-    if (type === 'blocked') daily.broke += 1;
-    if (tookOver) daily.taken += 1;
+    applyPaintStats(stats, daily, tr, color);
+    saveStats(db, stats, now);
     saveDaily(db, daily);
 
     return {
-      type,
+      type: tr.type,
+      blockedBy: tr.blockedBy,
       charged: G.PAINT_COST,
-      tookOver,
+      tookOver: tr.tookOver,
       pixel: fetchPixelDto(db, x, y),
       chunkRev: rev,
       ...pointsState(user, now),
@@ -474,14 +866,13 @@ function protectPixel(db, userId, x, y) {
     const now = Date.now();
     const user = loadUserById(db, userId);
     if (!user) throw new HttpError(401, 'UNAUTHORIZED', '请先登录');
-
     accruePoints(user, now);
     const existing = db.prepare('SELECT * FROM pixels WHERE x = ? AND y = ?').get(x, y);
     if (!existing) throw new HttpError(400, 'NOT_PAINTED', '这里还没有像素，先绘制一个再保护吧');
     if (existing.owner_id !== userId) throw new HttpError(403, 'NOT_OWNER', '只能给自己的像素加护盾');
 
     chargePoints(user, G.SHIELD_COST, now);
-    const shields = existing.shields + 1;
+    const shields = (Number(existing.shields) || 0) + 1;
     const rev = bumpRev(db);
     db.prepare('UPDATE pixels SET shields = ?, updated_at = ?, rev = ? WHERE x = ? AND y = ?').run(
       shields,
@@ -492,13 +883,9 @@ function protectPixel(db, userId, x, y) {
     );
     savePoints(db, user);
 
-    // 任务统计：累计/今日护盾层数
     const stats = loadStats(db, userId);
-    stats.shields_added += 1;
+    stats.shields_added = (Number(stats.shields_added) || 0) + 1;
     saveStats(db, stats, now);
-    const daily = loadDaily(db, userId, dayKey(now));
-    daily.shields += 1;
-    saveDaily(db, daily);
 
     return {
       type: 'protected',
@@ -506,6 +893,142 @@ function protectPixel(db, userId, x, y) {
       tookOver: false,
       pixel: fetchPixelDto(db, x, y),
       chunkRev: rev,
+      ...pointsState(user, now),
+    };
+  });
+}
+
+/** Bresenham 整数直线（含首尾两端点，8 连通，支持任意斜线） */
+function lineCells(x1, y1, x2, y2) {
+  const cells = [];
+  const dx = Math.abs(x2 - x1);
+  const sx = x1 < x2 ? 1 : -1;
+  const dy = -Math.abs(y2 - y1);
+  const sy = y1 < y2 ? 1 : -1;
+  let err = dx + dy;
+  let x = x1;
+  let y = y1;
+  for (;;) {
+    cells.push([x, y]);
+    if (x === x2 && y === y2) break;
+    const e2 = 2 * err;
+    if (e2 >= dy) {
+      err += dy;
+      x += sx;
+    }
+    if (e2 <= dx) {
+      err += dx;
+      y += sy;
+    }
+  }
+  return cells;
+}
+
+/**
+ * 线画笔：沿两点之间的直线逐格执行与绘制相同的规则（需要已购买线画笔）。
+ * 每格消耗 PAINT_COST 积分；已经是目标颜色的格子跳过、不扣分。
+ */
+function paintLine(db, userId, x1, y1, x2, y2, color) {
+  validatePixelCoords(x1, y1);
+  validatePixelCoords(x2, y2);
+  if (!Number.isInteger(color) || color < 0 || color >= G.COLORS.length) {
+    throw new HttpError(400, 'INVALID_COLOR', '无效的颜色');
+  }
+  const cells = lineCells(x1, y1, x2, y2);
+  if (cells.length > G.MAX_LINE_PIXELS) {
+    throw new HttpError(400, 'LINE_TOO_LONG', `直线太长（${cells.length} 格），最多 ${G.MAX_LINE_PIXELS} 格`);
+  }
+
+  return tx(db, () => {
+    const now = Date.now();
+    const user = loadUserById(db, userId);
+    if (!user) throw new HttpError(401, 'UNAUTHORIZED', '请先登录');
+    accruePoints(user, now);
+    const owned = db
+      .prepare('SELECT 1 AS x FROM inventory WHERE user_id = ? AND item_id = ? AND qty > 0')
+      .get(userId, 'line_brush');
+    if (!owned) throw new HttpError(403, 'LINE_BRUSH_REQUIRED', '需要先在商店购买线画笔');
+
+    const sel = db.prepare('SELECT * FROM pixels WHERE x = ? AND y = ?');
+    const ops = [];
+    let blocked = 0;
+    let tookOver = 0;
+    for (const [x, y] of cells) {
+      const existing = sel.get(x, y);
+      const tr = paintTransition(existing, userId, color, now);
+      if (!tr) continue;
+      ops.push({ x, y, tr });
+      if (tr.type === 'blocked') blocked += 1;
+      if (tr.tookOver) tookOver += 1;
+    }
+    const skipped = cells.length - ops.length;
+    if (!ops.length) {
+      return {
+        type: 'line',
+        charged: 0,
+        cells: cells.length,
+        changed: 0,
+        skipped,
+        blocked: 0,
+        tookOver: 0,
+        pixels: [],
+        chunkRevs: {},
+        ...pointsState(user, now),
+      };
+    }
+    const cost = ops.length * G.PAINT_COST;
+    if (user.points < cost) {
+      throw new HttpError(402, 'NO_POINTS', `积分不足：这条直线需要 ${cost} 积分，当前只有 ${user.points} 积分`);
+    }
+    chargePoints(user, cost, now);
+
+    let rev = Number(db.prepare("SELECT v FROM kv WHERE k = 'rev'").get().v) || 0;
+    const stats = loadStats(db, userId);
+    const daily = loadDaily(db, userId, dayKey(now));
+    const chunkRevs = {};
+    const insertStmt = db.prepare(
+      `INSERT INTO pixels(x, y, cx, cy, color, owner_id, shields, barrier, barrier_expires, updated_at, rev)
+       VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    const updateStmt = db.prepare(
+      `UPDATE pixels SET color = ?, owner_id = ?, shields = ?, barrier = ?, barrier_expires = ?, updated_at = ?, rev = ?
+       WHERE x = ? AND y = ?`
+    );
+    const blockStmt = db.prepare(
+      'UPDATE pixels SET shields = ?, barrier = ?, barrier_expires = ?, updated_at = ?, rev = ? WHERE x = ? AND y = ?'
+    );
+    for (const op of ops) {
+      rev += 1;
+      const tr = op.tr;
+      const cx = Math.floor(op.x / G.CHUNK_SIZE);
+      const cy = Math.floor(op.y / G.CHUNK_SIZE);
+      if (tr.type === 'placed') {
+        insertStmt.run(op.x, op.y, cx, cy, color, userId, 0, 0, 0, now, rev);
+      } else if (tr.type === 'blocked') {
+        blockStmt.run(tr.shields, tr.barrier, tr.barrierExpires, now, rev, op.x, op.y);
+      } else {
+        updateStmt.run(color, userId, tr.shields, tr.barrier, tr.barrierExpires, now, rev, op.x, op.y);
+      }
+      const k = cx + ',' + cy;
+      chunkRevs[k] = Math.max(chunkRevs[k] || 0, rev);
+      applyPaintStats(stats, daily, tr, color);
+    }
+    db.prepare("UPDATE kv SET v = ? WHERE k = 'rev'").run(String(rev));
+    savePoints(db, user);
+    saveStats(db, stats, now);
+    saveDaily(db, daily);
+
+    const pixels = ops.map((op) => fetchPixelDto(db, op.x, op.y));
+    return {
+      type: 'line',
+      charged: cost,
+      cells: cells.length,
+      changed: ops.length,
+      skipped,
+      blocked,
+      tookOver,
+      pixels,
+      chunkRevs,
       ...pointsState(user, now),
     };
   });
@@ -541,9 +1064,10 @@ function getChunkData(db, keys) {
   if (keys.length > G.MAX_CHUNK_KEYS) {
     throw new HttpError(400, 'TOO_MANY_KEYS', `一次最多请求 ${G.MAX_CHUNK_KEYS} 个区块`);
   }
+  const now = Date.now();
   const out = {};
   const stmt = db.prepare(
-    `SELECT p.x, p.y, p.color, p.shields, p.owner_id, p.rev, u.username AS owner_name
+    `SELECT p.x, p.y, p.color, p.shields, p.barrier, p.barrier_expires, p.owner_id, p.rev, u.username AS owner_name
      FROM pixels p JOIN users u ON u.id = p.owner_id
      WHERE p.cx = ? AND p.cy = ?`
   );
@@ -566,6 +1090,7 @@ function getChunkData(db, keys) {
     let maxRev = 0;
     const pixels = rows.map((r) => {
       if (r.rev > maxRev) maxRev = r.rev;
+      const barrier = activeBarrier(r, now);
       return [
         r.x - cx * G.CHUNK_SIZE,
         r.y - cy * G.CHUNK_SIZE,
@@ -573,6 +1098,8 @@ function getChunkData(db, keys) {
         r.shields,
         r.owner_id,
         r.owner_name,
+        barrier,
+        barrier ? Number(r.barrier_expires) : 0,
       ];
     });
     out[`${cx},${cy}`] = { rev: maxRev, pixels };
@@ -582,8 +1109,6 @@ function getChunkData(db, keys) {
 
 /**
  * 一次请求返回「视野内区块 meta + 客户端缺少或过期的区块数据」。
- * have 为 { "cx,cy": rev }：客户端已有的区块版本；命中相同 rev 的区块不再下发像素。
- * 过期区块按距离视野中心由近到远取前 MAX_CHUNK_KEYS 个，减少穿透隧道的往返次数。
  */
 function syncView(db, { x1, y1, x2, y2, cx, cy, have }) {
   const metaRes = getChunkMeta(db, x1, y1, x2, y2);
@@ -618,6 +1143,11 @@ module.exports = {
   getMe,
   paintPixel,
   protectPixel,
+  paintLine,
+  lineCells,
+  buyItem,
+  useItem,
+  touchActivity,
   getChunkMeta,
   getChunkData,
   syncView,
@@ -626,4 +1156,5 @@ module.exports = {
   publicUser,
   pointsState,
   accruePoints,
+  loadInventory,
 };
