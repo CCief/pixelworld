@@ -9,4 +9,4 @@
 //
 // 留空表示使用当前站点同源：本机直接打开 http://localhost:8787 时会自动走同源，不受这里影响；
 // 若把整个网站（前后端）通过内网穿透对外提供，也保持留空即可。
-window.PIXELWORLD_API_BASE = "https://3os6xw-ip-223-166-250-135.tunnelmole.net";
+window.PIXELWORLD_API_BASE = "https://y000to-ip-223-166-250-135.tunnelmole.net";
