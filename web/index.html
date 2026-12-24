@@ -7,7 +7,7 @@
   <meta name="description" content="PixelWorld —— 一亿 × 一亿的多人公共像素画布。用积分绘制像素、叠加护盾，和所有人一起争夺这片无限画布。">
   <title>PixelWorld · 亿万像素画布</title>
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="style.css?v=20261224a">
+  <link rel="stylesheet" href="style.css?v=20261224b">
 </head>
 <body>
   <header class="topbar">
@@ -103,22 +103,30 @@
 
   <div id="toasts" class="toasts" aria-live="polite"></div>
 
-  <!-- 临时注册 -->
-  <div class="modal-backdrop hidden" id="registerModal" role="dialog" aria-modal="true" aria-labelledby="registerTitle">
+  <!-- 登录 / 注册（正式账号）与临时体验 -->
+  <div class="modal-backdrop hidden" id="authModal" role="dialog" aria-modal="true" aria-labelledby="authTitle">
     <div class="modal">
       <button type="button" class="modal-close" data-close-modal aria-label="关闭">&times;</button>
       <div class="modal-head">
-        <h2 id="registerTitle">临时注册</h2>
-        <p class="lead">不用密码、不用邮箱。填个昵称（或留空随机生成），马上就能在画布上落笔。</p>
+        <h2 id="authTitle">进入像素世界</h2>
+        <p class="lead">注册一个正式账号（昵称 + 密码），换设备也能继续玩；或者点一下「临时体验」马上开画。</p>
       </div>
-      <form id="registerForm" novalidate>
-        <label class="field"><span>昵称（可选）</span><input id="regUsername" name="username" type="text" maxlength="16" autocomplete="off" placeholder="留空随机生成；2~16 位中文、字母、数字"></label>
-        <div id="registerError" class="form-error hidden" role="alert"></div>
-        <button type="submit" class="btn btn-primary btn-block" id="registerSubmit">开始绘制</button>
+      <div class="tabs" role="tablist" aria-label="登录或注册">
+        <button type="button" class="tab active" data-auth-tab="login" role="tab" aria-selected="true">登录</button>
+        <button type="button" class="tab" data-auth-tab="register" role="tab" aria-selected="false">注册正式账号</button>
+      </div>
+      <form id="authForm" novalidate>
+        <label class="field"><span>昵称</span><input id="authUsername" name="username" type="text" maxlength="16" autocomplete="username" autocapitalize="off" spellcheck="false" placeholder="2~16 位中文、字母、数字、_ 或 -"></label>
+        <label class="field"><span>密码</span><input id="authPassword" name="password" type="password" maxlength="64" autocomplete="current-password" placeholder="至少 6 位"></label>
+        <label class="field hidden" id="authConfirmField"><span>确认密码</span><input id="authConfirm" type="password" maxlength="64" autocomplete="new-password" placeholder="再输入一次密码"></label>
+        <div id="authError" class="form-error hidden" role="alert"></div>
+        <button type="submit" class="btn btn-primary btn-block" id="authSubmit">登录</button>
       </form>
+      <div class="divider"><span>或者</span></div>
+      <button type="button" class="btn btn-ghost btn-block" id="guestBtn">临时体验（免注册，立即开画）</button>
       <div class="modal-foot">
-        <p>临时账号 <b>永久有效</b>，不会过期，像素与护盾会一直保留。</p>
-        <p>登录凭据只保存在浏览器本地，清缓存、换设备或退出后无法找回。</p>
+        <p><b>正式账号</b>：用昵称和密码登录，像素、积分与护盾永久保留，换设备也能找回。</p>
+        <p><b>临时账号</b>：点一下就有，凭据只保存在当前浏览器，清缓存、换设备或退出后无法找回。</p>
       </div>
     </div>
   </div>
@@ -133,7 +141,7 @@
       <ol class="rules" id="rulesList"></ol>
       <div class="server-config">
         <h3>后端服务器设置</h3>
-        <p class="muted">GitHub Pages 只托管静态页面；账号、积分、像素、护盾等全部数据都保存在你自己后端的本机文件 <code>data/pixelworld.db</code> 里。把内网穿透提供的 HTTPS 后端地址填在这里即可（留空表示使用当前站点同源）。</p>
+        <p class="muted">数据默认保存在 Cloudflare（Pages Functions + D1 数据库），全球可访问。这里只用于临时切换后端地址，例如本机调试 <code>http://localhost:8787</code>（留空表示使用当前站点同源）。</p>
         <form id="apiForm" class="api-form" autocomplete="off">
           <input id="apiBaseInput" type="url" placeholder="https://your-backend.example.com" spellcheck="false">
           <button type="submit" class="btn btn-small btn-primary">保存并重连</button>
@@ -155,7 +163,7 @@
     </div>
   </div>
 
-  <script src="config.js?v=20261224a"></script>
-  <script src="app.js?v=20261224a"></script>
+  <script src="config.js?v=20261224b"></script>
+  <script src="app.js?v=20261224b"></script>
 </body>
 </html>

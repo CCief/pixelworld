@@ -10,14 +10,17 @@ CREATE TABLE IF NOT EXISTS kv (
   v TEXT NOT NULL
 );
 
--- 所有账号都是临时账号：没有密码、没有邮箱，只有昵称、积分、创建/到期时间
+-- 账号：
+--   password_hash IS NULL  → 临时账号（无密码，凭浏览器本地令牌自动登录）
+--   password_hash 非 NULL  → 正式账号（昵称 + 密码，任意设备可登录）
 CREATE TABLE IF NOT EXISTS users (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   username TEXT NOT NULL COLLATE NOCASE UNIQUE,
   points INTEGER NOT NULL,
   last_regen INTEGER NOT NULL,
   created_at INTEGER NOT NULL,
-  expires_at INTEGER NOT NULL
+  expires_at INTEGER NOT NULL,
+  password_hash TEXT
 );
 
 CREATE TABLE IF NOT EXISTS sessions (
@@ -53,7 +56,8 @@ CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
 function upgradeLegacySchema(db) {
   const cols = db.prepare('PRAGMA table_info(users)').all().map((r) => r.name);
   if (!cols.length) return;
-  const legacy = cols.includes('password_hash') || cols.includes('is_guest') || !cols.includes('expires_at');
+  // 最早的版本是「正式账号 + 密码 + is_guest」结构（带 is_guest 列，且没有积分恢复字段）
+  const legacy = cols.includes('is_guest') || !cols.includes('expires_at') || !cols.includes('username');
   if (!legacy) return;
   const count = Number(db.prepare('SELECT COUNT(*) AS n FROM users').get().n);
   if (count === 0) {
@@ -61,8 +65,19 @@ function upgradeLegacySchema(db) {
     return;
   }
   throw new Error(
-    '检测到旧版数据库结构（含正式账号/密码字段）。新版只支持临时账号，请先备份并删除 data/pixelworld.db* 文件后重启。'
+    '检测到旧版数据库结构（含 is_guest 字段）。新版只支持临时账号 / 正式账号，请先备份并删除 data/pixelworld.db* 文件后重启。'
   );
+}
+
+/**
+ * 给旧于 v1.1 的库补上新加的列（v1.0 只有临时账号，没有 password_hash）。
+ * 已有的临时账号保持 password_hash = NULL，继续按临时账号工作。
+ */
+function ensureColumns(db) {
+  const cols = db.prepare('PRAGMA table_info(users)').all().map((r) => r.name);
+  if (cols.length && !cols.includes('password_hash')) {
+    db.exec('ALTER TABLE users ADD COLUMN password_hash TEXT');
+  }
 }
 
 /**
@@ -78,7 +93,8 @@ function openDb(file) {
   db.exec('PRAGMA busy_timeout = 5000');
   upgradeLegacySchema(db);
   db.exec(SCHEMA);
-  // 临时账号现已改为永久有效：把旧库里遗留的到期时间统一归零（0 = 永不过期），保留原有账号与像素数据
+  ensureColumns(db);
+  // 账号现已永久有效：把旧库里遗留的到期时间统一归零（0 = 永不过期），保留原有账号与像素数据
   db.exec('UPDATE users SET expires_at = 0 WHERE expires_at <> 0; UPDATE sessions SET expires_at = 0 WHERE expires_at <> 0;');
   db.prepare("INSERT OR IGNORE INTO kv(k, v) VALUES('rev', '0')").run();
   return db;

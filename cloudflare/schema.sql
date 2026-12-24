@@ -6,14 +6,17 @@ CREATE TABLE IF NOT EXISTS kv (
   v TEXT NOT NULL
 );
 
--- 所有账号都是临时账号：没有密码、没有邮箱，只有昵称、积分、创建/到期时间（expires_at = 0 表示永不过期）
+-- 账号：
+--   password_hash IS NULL  → 临时账号（无密码，凭浏览器本地令牌自动登录）
+--   password_hash 非 NULL  → 正式账号（昵称 + 密码，任意设备可登录）
 CREATE TABLE IF NOT EXISTS users (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   username TEXT NOT NULL COLLATE NOCASE UNIQUE,
   points INTEGER NOT NULL,
   last_regen INTEGER NOT NULL,
   created_at INTEGER NOT NULL,
-  expires_at INTEGER NOT NULL
+  expires_at INTEGER NOT NULL,
+  password_hash TEXT
 );
 
 CREATE TABLE IF NOT EXISTS sessions (

@@ -101,6 +101,7 @@
 
     selectedColor: 0,
     tool: 'paint',
+    authMode: 'login',
 
     view: { cx: WORLD / 2, cy: WORLD / 2, zoom: DEFAULT_ZOOM },
     cssW: 0,
@@ -129,6 +130,7 @@
   let pendingCost = 0; // 已在界面上预扣、但后端还没确认的积分
   let mePromise = null;
   let confirmResolver = null;
+  let guestBusy = false;
   let drag = null;
   let drawScheduled = false;
 
@@ -377,7 +379,7 @@
       ctx.textBaseline = 'middle';
       const tip = state.me
         ? '这片区域还是空的 —— 点击画布，落下第一颗像素'
-        : '这片区域还是空的 —— 临时注册后点击画布，落下第一颗像素';
+        : '这片区域还是空的 —— 登录或临时体验后点击画布，落下第一颗像素';
       ctx.fillText(tip, W / 2, H / 2 + 16);
       ctx.textAlign = 'left';
       ctx.textBaseline = 'alphabetic';
@@ -738,7 +740,7 @@
 
   function handleSessionLost(err) {
     if (!state.token) return;
-    const msg = (err && err.message) || '登录凭据已失效，请重新注册临时账号';
+    const msg = (err && err.message) || '登录凭据已失效，请重新登录或临时体验';
     clearAuth();
     renderAuthArea();
     updateInspector();
@@ -751,6 +753,7 @@
     if (!area) return;
     area.replaceChildren();
     if (state.me) {
+      const regular = state.me.isTemp === false;
       const pill = h(
         'div',
         { class: 'points-pill', title: '积分会随时间自动恢复，可用来绘制像素与叠加护盾' },
@@ -760,10 +763,10 @@
       );
       const chip = h(
         'div',
-        { class: 'user-chip', title: '临时账号 · 永久有效' },
+        { class: 'user-chip', title: regular ? '正式账号 · 可用昵称和密码在任意设备登录' : '临时账号 · 凭据只保存在当前浏览器' },
         h('span', { class: 'avatar', 'aria-hidden': 'true' }, (state.me.username || '?').slice(0, 1)),
         h('span', { class: 'username' }, state.me.username),
-        h('span', { class: 'tag' }, '临时')
+        h('span', { class: regular ? 'tag tag-regular' : 'tag' }, regular ? '正式' : '临时')
       );
       area.append(
         pill,
@@ -775,7 +778,8 @@
     } else {
       area.append(
         h('button', { class: 'btn btn-ghost help-btn', type: 'button', onclick: openHelp }, '玩法'),
-        h('button', { class: 'btn btn-primary', type: 'button', id: 'headerRegisterBtn', onclick: openRegister }, '临时注册')
+        h('button', { class: 'btn btn-ghost', type: 'button', id: 'headerGuestBtn', onclick: doGuest }, '临时体验'),
+        h('button', { class: 'btn btn-primary', type: 'button', id: 'headerAuthBtn', onclick: () => openAuth('login') }, '登录 / 注册')
       );
     }
   }
@@ -788,58 +792,141 @@
       /* ignore */
     }
     applyUser(res.user);
-    closeModal($('registerModal'));
+    closeModal($('authModal'));
     renderAuthArea();
     updateInspector();
     requestDraw();
     toast(message, 'success', 3000);
   }
 
-  async function onRegisterSubmit(e) {
+  function authFail(msg) {
+    const errBox = $('authError');
+    errBox.textContent = msg;
+    errBox.classList.remove('hidden');
+  }
+
+  function hideAuthError() {
+    const errBox = $('authError');
+    if (errBox) errBox.classList.add('hidden');
+  }
+
+  function setAuthMode(mode) {
+    state.authMode = mode === 'register' ? 'register' : 'login';
+    const isRegister = state.authMode === 'register';
+    document.querySelectorAll('#authModal [data-auth-tab]').forEach((tab) => {
+      const on = tab.dataset.authTab === state.authMode;
+      tab.classList.toggle('active', on);
+      tab.setAttribute('aria-selected', String(on));
+    });
+    $('authConfirmField').classList.toggle('hidden', !isRegister);
+    $('authPassword').setAttribute('autocomplete', isRegister ? 'new-password' : 'current-password');
+    $('authPassword').setAttribute('placeholder', isRegister ? '6~64 位，建议字母 + 数字' : '输入密码');
+    $('authSubmit').textContent = isRegister ? '注册并进入' : '登录';
+    hideAuthError();
+  }
+
+  function openAuth(mode) {
+    setAuthMode(mode || 'login');
+    const pwd = $('authPassword');
+    if (pwd) pwd.value = '';
+    const cf = $('authConfirm');
+    if (cf) cf.value = '';
+    openModal($('authModal'));
+  }
+
+  async function onAuthSubmit(e) {
     e.preventDefault();
-    const rawName = $('regUsername').value.trim();
-    const errBox = $('registerError');
-    const fail = (msg) => {
-      errBox.textContent = msg;
-      errBox.classList.remove('hidden');
-    };
-    errBox.classList.add('hidden');
-    if (rawName && !/^[A-Za-z0-9_\-\u4e00-\u9fa5]{2,16}$/.test(rawName)) {
-      return fail('昵称需为 2~16 位中文、字母、数字、下划线或短横线；留空则自动随机生成');
-    }
-    const btn = $('registerSubmit');
+    hideAuthError();
+    const isRegister = state.authMode === 'register';
+    const username = $('authUsername').value.trim();
+    const password = $('authPassword').value;
+    const btn = $('authSubmit');
     if (btn.disabled) return;
+    if (!username) return authFail('请输入昵称');
+    if (!/^[A-Za-z0-9_\-\u4e00-\u9fa5]{2,16}$/.test(username)) {
+      return authFail('昵称需为 2~16 位中文、字母、数字、下划线或短横线');
+    }
+    if (!password) return authFail('请输入密码');
+    if (isRegister) {
+      if (password.length < 6) return authFail('密码至少 6 位');
+      if (password.length > 64) return authFail('密码最多 64 位');
+      if ($('authConfirm').value !== password) return authFail('两次输入的密码不一致');
+    }
     btn.disabled = true;
-    btn.textContent = '正在创建…';
+    btn.textContent = isRegister ? '正在注册…' : '登录中…';
     try {
-      const res = await api('/api/register', { method: 'POST', body: { username: rawName } });
-      $('regUsername').value = '';
+      const res = await api(isRegister ? '/api/account/register' : '/api/account/login', {
+        method: 'POST',
+        body: { username, password },
+      });
+      $('authPassword').value = '';
+      $('authConfirm').value = '';
+      const startPoints = state.meta ? state.meta.startPoints : 20;
+      acceptAuth(
+        res,
+        isRegister
+          ? `正式账号「${res.user.username}」注册成功，赠送 ${startPoints} 积分！`
+          : `欢迎回来，${res.user.username}！`
+      );
+    } catch (err) {
+      authFail(err && err.message ? err.message : '操作失败，请重试');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = state.authMode === 'register' ? '注册并进入' : '登录';
+    }
+  }
+
+  async function doGuest() {
+    if (guestBusy) return;
+    guestBusy = true;
+    const btn = $('guestBtn');
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = '正在创建临时账号…';
+    }
+    try {
+      const res = await api('/api/register', { method: 'POST', body: { username: '' } });
       const startPoints = state.meta ? state.meta.startPoints : 20;
       acceptAuth(res, `临时账号「${res.user.username}」已就绪，赠送 ${startPoints} 积分！`);
     } catch (err) {
-      fail(err.message || '创建失败，请重试');
+      const modal = $('authModal');
+      if (modal && !modal.classList.contains('hidden')) authFail(err && err.message ? err.message : '创建临时账号失败，请重试');
+      else toastError(err);
     } finally {
-      btn.disabled = false;
-      btn.textContent = '开始绘制';
+      guestBusy = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = '临时体验（免注册，立即开画）';
+      }
     }
   }
 
   async function logout() {
-    const ok = await confirmAction({
-      title: '退出这个临时账号？',
-      message:
-        '临时账号没有密码，登录凭据只保存在当前浏览器。\n退出后这个浏览器将无法再回到该账号，剩余积分也会一起失去（已画的像素仍留在画布上）。',
-      okText: '仍要退出',
-      cancelText: '取消',
-    });
+    const isTemp = !state.me || state.me.isTemp !== false;
+    const ok = await confirmAction(
+      isTemp
+        ? {
+            title: '退出这个临时账号？',
+            message:
+              '临时账号没有密码，登录凭据只保存在当前浏览器。\n退出后这个浏览器将无法再回到该账号，剩余积分也会一起失去（已画的像素仍留在画布上）。',
+            okText: '仍要退出',
+            cancelText: '取消',
+          }
+        : {
+            title: '退出登录？',
+            message: '退出后会回到未登录状态；像素、积分和护盾都保留在这个正式账号里，之后随时可以用昵称和密码重新登录。',
+            okText: '退出登录',
+            cancelText: '取消',
+          }
+    );
     if (!ok) return;
-    // 先清本地登录态并立即更新界面，注销请求在后台发出（不必等 1~2 秒隧道往返）
+    // 先清本地登录态并立即更新界面，注销请求在后台发出
     const req = api('/api/logout', { method: 'POST', body: {} }).catch(() => {});
     clearAuth();
     renderAuthArea();
     updateInspector();
     requestDraw();
-    toast('已退出，可随时重新临时注册', 'info', 2000);
+    toast(isTemp ? '已退出，可随时重新登录或临时体验' : '已退出登录，欢迎随时回来', 'info', 2200);
     void req;
   }
 
@@ -865,12 +952,6 @@
 
   function closeModal(el) {
     if (el) el.classList.add('hidden');
-  }
-
-  function openRegister() {
-    const errBox = $('registerError');
-    if (errBox) errBox.classList.add('hidden');
-    openModal($('registerModal'));
   }
 
   function confirmAction({ title, message, okText = '继续', cancelText = '取消' }) {
@@ -915,7 +996,7 @@
     const m = state.meta || FALLBACK_META;
     const regenSec = Math.round(m.regenIntervalMs / 1000);
     const items = [
-      `点右上角「临时注册」立即创建临时账号（昵称可选，留空随机），送 <b>${m.startPoints} 积分</b>；所有账号都是临时账号，<b>永久有效、不会过期</b>，不需要密码和邮箱。`,
+      `点右上角「登录 / 注册」可以注册 <b>正式账号</b>（昵称 + 密码），之后在任何设备都能用密码登录；也可以直接点「临时体验」一键创建<b>临时账号</b>（凭据只保存在当前浏览器）。两种账号都送 <b>${m.startPoints} 积分</b>，<b>永久有效、不会过期</b>。`,
       `积分自动恢复：每 <b>${regenSec} 秒 +1</b>，最多储存 <b>${m.pointCap}</b> 积分。离线时间也会累积，直到上限。`,
       `绘制 / 改色：点击任意像素消耗 <b>${m.paintCost} 积分</b>；如果目标颜色和当前一样，不扣分。`,
       `占领：覆盖别人<b>没有护盾</b>的像素后，这个像素就归你了。`,
@@ -930,11 +1011,12 @@
     const line = $('myStats');
     if (!line) return;
     if (!state.me) {
-      line.textContent = '还没有临时账号。点右上角「临时注册」即可开始，无需密码或邮箱。';
+      line.textContent = '尚未登录。点右上角「登录 / 注册」，或直接「临时体验」。';
       return;
     }
     const s = state.me.stats || { pixels: 0, shields: 0 };
-    line.textContent = `我的数据：${s.pixels} 个像素 · ${s.shields} 层护盾 · 临时账号永久有效`;
+    const kind = state.me.isTemp === false ? '正式账号（可用昵称和密码登录）' : '临时账号（仅当前浏览器有效）';
+    line.textContent = `我的数据：${s.pixels} 个像素 · ${s.shields} 层护盾 · ${kind}`;
   }
 
   function openHelp() {
@@ -1042,13 +1124,13 @@
     const p = onPixel ? getPixelAt(hv.x, hv.y) : null;
 
     if (state.tool === 'protect') {
-      if (!state.me) return '护盾工具：临时注册后，点击自己的像素加护盾（1 积分 / 层）';
+      if (!state.me) return '护盾工具：登录或临时体验后，点击自己的像素加护盾（1 积分 / 层）';
       if (!p) return onPixel ? '这里还没有像素，先用「绘制」工具涂一格' : '点击自己的像素加 1 层护盾（' + cost.shield + ' 积分 / 层）';
       if (p.ownerId !== state.me.id) return '只能给自己的像素加护盾';
       return `点击加 1 层护盾（当前 ${p.shields} 层，消耗 ${cost.shield} 积分）`;
     }
 
-    if (!state.me) return '绘制工具：临时注册后，点击画布落下像素（1 积分 / 格）';
+    if (!state.me) return '绘制工具：登录或临时体验后，点击画布落下像素（1 积分 / 格）';
     if (!onPixel) return `点击画布绘制当前颜色（${cost.paint} 积分 / 格）· 拖动平移 · 滚轮缩放`;
     if (!p) return `空地 · 点击用当前颜色绘制（${cost.paint} 积分）`;
     if (p.ownerId === state.me.id) {
@@ -1212,8 +1294,8 @@
 
   async function doPaint(x, y) {
     if (!state.me) {
-      openRegister();
-      toast('先临时注册一下，就能落下像素了', 'info');
+      openAuth('login');
+      toast('先登录或临时体验，就能落下像素了', 'info');
       return;
     }
     const local = getPixelAt(x, y);
@@ -1285,8 +1367,8 @@
 
   function doProtect(x, y) {
     if (!state.me) {
-      openRegister();
-      toast('先临时注册一下，才能加护盾', 'info');
+      openAuth('login');
+      toast('先登录或临时体验，才能加护盾', 'info');
       return;
     }
     const local = getPixelAt(x, y);
@@ -1516,8 +1598,12 @@
       else closeModal(open);
     });
 
-    // 临时注册
-    $('registerForm').addEventListener('submit', onRegisterSubmit);
+    // 登录 / 注册正式账号 + 临时体验
+    document.querySelectorAll('#authModal [data-auth-tab]').forEach((tab) => {
+      tab.addEventListener('click', () => setAuthMode(tab.dataset.authTab));
+    });
+    $('authForm').addEventListener('submit', onAuthSubmit);
+    $('guestBtn').addEventListener('click', doGuest);
 
     // 确认框
     $('confirmOk').addEventListener('click', () => resolveConfirm(true));
@@ -1606,7 +1692,7 @@
       applyMeta(res.meta);
       if (res.sessionInvalid) {
         clearAuth();
-        toast('登录凭据已失效，请重新临时注册', 'warn', 2600);
+        toast('登录凭据已失效，请重新登录或临时体验', 'warn', 2600);
       } else if (res.user) {
         applyUser(res.user);
       }

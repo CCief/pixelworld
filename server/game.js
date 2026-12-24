@@ -56,10 +56,10 @@ function publicUser(user, now) {
   return {
     id: user.id,
     username: user.username,
-    isTemp: true,
+    // 没有密码 = 临时账号（凭据只在本浏览器）；有密码 = 正式账号（任意设备可登录）
+    isTemp: !user.password_hash,
     createdAt: user.created_at,
-    // 临时账号永久有效
-    expiresAt: null,
+    expiresAt: null, // 永久有效
     ...pointsState(user, now),
   };
 }

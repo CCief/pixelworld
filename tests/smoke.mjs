@@ -127,6 +127,72 @@ try {
     ok('old /api/guest endpoint removed', oldGuest.status === 404 && oldGuest.data.error.code === 'NOT_FOUND', oldGuest.data);
   }
 
+  // ---- regular accounts (username + password), while temp accounts stay ----
+  {
+    const acctName = `User_${suffix}`;
+    const reg1 = await call('POST', '/api/account/register', { body: { username: acctName, password: 'secret123' } });
+    ok('regular register 201', reg1.status === 201 && typeof reg1.data.token === 'string', reg1.data);
+    const token1 = reg1.data.token;
+    const acctId = reg1.data.user.id;
+    ok(
+      'regular account isTemp=false, 20 points, never expires',
+      reg1.data.user.isTemp === false && reg1.data.user.points === 20 && reg1.data.user.expiresAt === null,
+      reg1.data.user
+    );
+    ok(
+      'regular account response leaks no password data',
+      !('password_hash' in reg1.data.user) && !('has_password' in reg1.data.user) && !JSON.stringify(reg1.data).includes('pbkdf2'),
+      reg1.data.user
+    );
+
+    const missName = await call('POST', '/api/account/register', { body: { username: '', password: 'secret123' } });
+    ok('regular register requires nickname', missName.status === 400 && missName.data.error.code === 'INVALID_USERNAME', missName.data);
+    const shortName = await call('POST', '/api/account/register', { body: { username: 'a', password: 'secret123' } });
+    ok('regular register rejects short nickname', shortName.status === 400 && shortName.data.error.code === 'INVALID_USERNAME', shortName.data);
+    const shortPass = await call('POST', '/api/account/register', { body: { username: `User2_${suffix}`, password: '12345' } });
+    ok('regular register rejects password < 6 chars', shortPass.status === 400 && shortPass.data.error.code === 'INVALID_PASSWORD', shortPass.data);
+    const longPass = await call('POST', '/api/account/register', { body: { username: `User2_${suffix}`, password: 'x'.repeat(65) } });
+    ok('regular register rejects password > 64 chars', longPass.status === 400 && longPass.data.error.code === 'INVALID_PASSWORD', longPass.data);
+    const dupName = await call('POST', '/api/account/register', { body: { username: acctName.toLowerCase(), password: 'secret456' } });
+    ok('regular register rejects duplicate nickname (case-insensitive)', dupName.status === 409 && dupName.data.error.code === 'USERNAME_TAKEN', dupName.data);
+
+    const tempName = `Tmp_${suffix}`;
+    const tmp = await call('POST', '/api/register', { body: { username: tempName } });
+    ok('temp register still works alongside regular accounts', tmp.status === 201 && tmp.data.user.isTemp === true, tmp.data && tmp.data.user);
+    const clashTemp = await call('POST', '/api/account/register', { body: { username: tempName, password: 'secret123' } });
+    ok('regular register cannot take a temp account nickname', clashTemp.status === 409 && clashTemp.data.error.code === 'USERNAME_TAKEN', clashTemp.data);
+    const tempLogin = await call('POST', '/api/account/login', { body: { username: tempName, password: 'whatever1' } });
+    ok('temp account cannot password-login', tempLogin.status === 401 && tempLogin.data.error.code === 'INVALID_CREDENTIALS', tempLogin.data);
+
+    const wrongPass = await call('POST', '/api/account/login', { body: { username: acctName, password: 'wrongpass' } });
+    ok('login wrong password -> 401 INVALID_CREDENTIALS', wrongPass.status === 401 && wrongPass.data.error.code === 'INVALID_CREDENTIALS', wrongPass.data);
+    const noUser = await call('POST', '/api/account/login', { body: { username: `Ghost_${suffix}`, password: 'secret123' } });
+    ok('login unknown nickname -> 401 INVALID_CREDENTIALS', noUser.status === 401 && noUser.data.error.code === 'INVALID_CREDENTIALS', noUser.data);
+    const missing = await call('POST', '/api/account/login', { body: { username: acctName, password: '' } });
+    ok('login missing password -> 400 MISSING_FIELDS', missing.status === 400 && missing.data.error.code === 'MISSING_FIELDS', missing.data);
+
+    const login1 = await call('POST', '/api/account/login', { body: { username: acctName.toUpperCase(), password: 'secret123' } });
+    ok(
+      'login succeeds (case-insensitive nickname) on a new session token',
+      login1.status === 200 && typeof login1.data.token === 'string' && login1.data.token !== token1 && login1.data.user.id === acctId && login1.data.user.isTemp === false,
+      login1.data && { token: typeof login1.data.token, user: login1.data.user }
+    );
+    const token2 = login1.data.token;
+    const me2 = await call('GET', '/api/me', { token: token2 });
+    ok('session from login works on /api/me', me2.status === 200 && me2.data.user.id === acctId && me2.data.user.isTemp === false, me2.data && me2.data.user);
+    const me1 = await call('GET', '/api/me', { token: token1 });
+    ok('original session still valid (multi-device)', me1.status === 200 && me1.data.user.id === acctId, me1.status);
+
+    const out2 = await call('POST', '/api/logout', { token: token2, body: {} });
+    ok('logout one session ok', out2.status === 200 && out2.data.ok === true);
+    ok('logged-out login session revoked', (await call('GET', '/api/me', { token: token2 })).status === 401);
+    ok('other device session survives logout', (await call('GET', '/api/me', { token: token1 })).status === 200);
+
+    // 退出后重新登录，账号数据都还在
+    await call('POST', '/api/logout', { token: token1, body: {} });
+    ok('logout revokes the original session too', (await call('GET', '/api/me', { token: token1 })).status === 401);
+  }
+
   // ---- paint ----
   const X = 50_000_000;
   const Y = 50_000_000;
@@ -309,18 +375,42 @@ try {
     ok('temp account never expires on /api/protect', protectStill.status === 200 && protectStill.data.type === 'protected', protectStill.data);
   }
 
+  // ---- regular account: paint + logout + password login restores the account ----
+  {
+    // 放在最后：这组会写一个像素并让全局 rev 递增，不能影响前面「first rev is 1」的断言
+    const regP = await call('POST', '/api/account/register', { body: { username: `PaintU_${suffix}`, password: 'paint123' } });
+    const pToken = regP.data.token;
+    const acctPaint = await call('POST', '/api/paint', { token: pToken, body: { x: 123456, y: 654321, color: 3 } });
+    ok('regular account can paint and pay points', acctPaint.status === 200 && acctPaint.data.type === 'placed' && acctPaint.data.points === 19, acctPaint.data);
+
+    await call('POST', '/api/logout', { token: pToken, body: {} });
+    const loginAgain = await call('POST', '/api/account/login', { body: { username: `PaintU_${suffix}`, password: 'paint123' } });
+    ok(
+      'after logout, password login restores the same account and points',
+      loginAgain.status === 200 && loginAgain.data.user.id === regP.data.user.id && loginAgain.data.user.points >= 19 && loginAgain.data.user.points <= 100 && loginAgain.data.user.isTemp === false,
+      loginAgain.data && loginAgain.data.user
+    );
+  }
+
   // ---- static files ----
   {
     const res = await fetch(base + '/');
     const html = await res.text();
-    ok('serves index.html', res.status === 200 && /text\/html/.test(res.headers.get('content-type') || '') && html.includes('PIXEL WORLD') && html.includes('临时注册'), res.status);
-    ok('index.html has no password/login form', !html.includes('type="password"') && !html.includes('id="authModal"'));
+    ok('serves index.html', res.status === 200 && /text\/html/.test(res.headers.get('content-type') || '') && html.includes('PIXEL WORLD') && html.includes('临时体验') && html.includes('id="authModal"'), res.status);
+    ok('index.html has regular login form + temp button', html.includes('type="password"') && html.includes('id="authForm"') && html.includes('id="guestBtn"'));
     const css = await fetch(base + '/style.css');
     ok('serves style.css', css.status === 200 && /text\/css/.test(css.headers.get('content-type') || ''));
     const js = await fetch(base + '/app.js');
     const jsText = await js.text();
     ok('serves app.js', js.status === 200 && /javascript/.test(js.headers.get('content-type') || ''));
-    ok('app.js calls only temp register endpoint', jsText.includes("'/api/register'") && !jsText.includes("'/api/login'") && !jsText.includes("'/api/guest'"));
+    ok(
+      'app.js uses account endpoints and keeps temp register',
+      jsText.includes("'/api/account/login'") &&
+        jsText.includes("'/api/account/register'") &&
+        jsText.includes("'/api/register'") &&
+        !jsText.includes("'/api/login'") &&
+        !jsText.includes("'/api/guest'")
+    );
     const traversal = await fetch(base + '/..%2f..%2fserver%2findex.js');
     const traversalText = await traversal.text();
     // Cloudflare Pages 对未知路径会回退到 index.html（200）；关键是绝不能吐出后端源码

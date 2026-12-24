@@ -134,8 +134,9 @@ function createLimiter(capacity, refillPerSecond) {
   };
 }
 
-const limitRegister = createLimiter(60, 60 / 3600); // 临时注册：每小时 60 个 / IP
+const limitRegister = createLimiter(60, 60 / 3600); // 注册（临时或正式）：每小时 60 个 / IP
 const limitWrite = createLimiter(90, 3); // 写下像素：突发 90 次，之后每秒 3 次 / IP
+const limitLogin = createLimiter(20, 20 / 60); // 正式账号登录：突发 20 次，之后每 3 秒 1 次 / IP
 
 function clientIp(req) {
   if (TRUST_PROXY) {
@@ -211,6 +212,34 @@ function createTempAccount(username) {
     }
   }
   throw new HttpError(500, 'REGISTER_FAILED', '创建临时账号失败，请重试');
+}
+
+function validatePassword(password) {
+  if (typeof password !== 'string' || password.length < 6) {
+    throw new HttpError(400, 'INVALID_PASSWORD', '密码至少 6 位');
+  }
+  if (password.length > 64) {
+    throw new HttpError(400, 'INVALID_PASSWORD', '密码最多 64 位');
+  }
+}
+
+/** 正式账号：昵称 + 密码（PBKDF2 加盐哈希存进 users.password_hash），永久有效 */
+function createRegularAccount(username, password) {
+  const now = Date.now();
+  const passwordHash = auth.hashPassword(password);
+  try {
+    const info = db
+      .prepare(
+        'INSERT INTO users(username, points, last_regen, created_at, expires_at, password_hash) VALUES(?, ?, ?, ?, ?, ?)'
+      )
+      .run(username, G.START_POINTS, now, now, 0, passwordHash);
+    return { id: Number(info.lastInsertRowid), now };
+  } catch (err) {
+    if (/UNIQUE/i.test(String(err && err.message))) {
+      throw new HttpError(409, 'USERNAME_TAKEN', '这个昵称已经被使用了，换一个吧');
+    }
+    throw err;
+  }
 }
 
 async function handleRegister(req, res, ip) {
@@ -312,6 +341,40 @@ async function handleApi(req, res, url, pathname) {
 
   // 唯一入口：临时注册（可选昵称；无密码、无邮箱、无登录接口）
   if (route === 'POST /api/register') return handleRegister(req, res, ip);
+
+  // 正式账号：注册（昵称 + 密码，之后可在任意设备登录）
+  if (route === 'POST /api/account/register') {
+    const body = await readJson(req);
+    const username = typeof body.username === 'string' ? body.username.trim() : '';
+    const password = typeof body.password === 'string' ? body.password : '';
+    if (!username || !USERNAME_RE.test(username)) {
+      throw new HttpError(400, 'INVALID_USERNAME', '昵称需为 2~16 位中文、字母、数字、下划线或短横线');
+    }
+    validatePassword(password);
+    if (!limitRegister(ip)) throw new HttpError(429, 'RATE_LIMITED', '注册太频繁，请稍后再试');
+    const created = createRegularAccount(username, password);
+    const session = auth.createSession(db, created.id, created.now);
+    return sendJson(res, 201, { token: session.token, user: game.getMe(db, created.id) });
+  }
+
+  // 正式账号：登录（昵称 + 密码）
+  if (route === 'POST /api/account/login') {
+    const body = await readJson(req);
+    const username = typeof body.username === 'string' ? body.username.trim() : '';
+    const password = typeof body.password === 'string' ? body.password : '';
+    if (!username || !password) throw new HttpError(400, 'MISSING_FIELDS', '请输入昵称和密码');
+    if (!limitLogin(ip)) throw new HttpError(429, 'RATE_LIMITED', '尝试太频繁，请稍后再试');
+    const row = db.prepare('SELECT * FROM users WHERE username = ?').get(username);
+    if (!row || !row.password_hash) {
+      auth.dummyVerify(password); // 与正常校验耗时一致，不泄露昵称是否存在
+      throw new HttpError(401, 'INVALID_CREDENTIALS', '昵称或密码不正确');
+    }
+    if (!auth.verifyPassword(password, row.password_hash)) {
+      throw new HttpError(401, 'INVALID_CREDENTIALS', '昵称或密码不正确');
+    }
+    const session = auth.createSession(db, row.id, Date.now());
+    return sendJson(res, 200, { token: session.token, user: game.getMe(db, row.id) });
+  }
 
   if (route === 'POST /api/logout') {
     const token = bearerToken(req);
