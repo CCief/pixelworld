@@ -15,6 +15,7 @@ CREATE TABLE IF NOT EXISTS kv (
 CREATE TABLE IF NOT EXISTS users (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   username TEXT NOT NULL COLLATE NOCASE UNIQUE,
+  uid INTEGER,
   points INTEGER NOT NULL,
   last_regen INTEGER NOT NULL,
   created_at INTEGER NOT NULL,
@@ -160,6 +161,7 @@ function tableColumns(db, table) {
 function ensureColumns(db) {
   const wanted = [
     ['users', 'password_hash', 'TEXT'],
+    ['users', 'uid', 'INTEGER'],
     ['pixels', 'barrier', 'INTEGER NOT NULL DEFAULT 0'],
     ['pixels', 'barrier_expires', 'INTEGER NOT NULL DEFAULT 0'],
     ['user_stats', 'checkin_total', 'INTEGER NOT NULL DEFAULT 0'],
@@ -198,6 +200,7 @@ function openDb(file) {
   db.exec('PRAGMA busy_timeout = 5000');
   db.exec(SCHEMA);
   ensureColumns(db);
+  migrateUids(db);
   // 账号现已永久有效：把旧库里遗留的到期时间统一归零（0 = 永不过期）
   db.exec('UPDATE users SET expires_at = 0 WHERE expires_at <> 0; UPDATE sessions SET expires_at = 0 WHERE expires_at <> 0;');
   db.prepare("INSERT OR IGNORE INTO kv(k, v) VALUES('rev', '0')").run();
@@ -271,6 +274,54 @@ function migratePalette32(db) {
       db.prepare("UPDATE kv SET v = ? WHERE k = 'rev'").run(String(nextRev));
     }
     db.prepare("INSERT OR REPLACE INTO kv(k, v) VALUES(?, '1')").run(PALETTE_32_MARK);
+  });
+}
+
+/**
+ * 账号 UID：从 1 开始按注册顺序分配，全站唯一（展示为 UID0000000001 ~ UID2147483647）。
+ * - 旧库首次升级：按注册先后回填；站长账号固定拿 0000000001，其余从 0000000002 起
+ * - 新账号：由 allocateUid 从 kv.next_uid 顺序取号，不复用已发出的号
+ */
+const UID_MARK = 'uid_v1';
+
+function migrateUids(db) {
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_uid ON users(uid)');
+  if (db.prepare('SELECT 1 AS x FROM kv WHERE k = ?').get(UID_MARK)) return;
+  tx(db, () => {
+    const taken = new Set(
+      db
+        .prepare('SELECT uid FROM users WHERE uid IS NOT NULL')
+        .all()
+        .map((r) => Number(r.uid))
+    );
+    const pending = db.prepare('SELECT id, username FROM users WHERE uid IS NULL ORDER BY id').all();
+    const setUid = db.prepare('UPDATE users SET uid = ? WHERE id = ?');
+    let next = G.UID_MIN;
+    const take = () => {
+      while (taken.has(next)) next++;
+      const value = next;
+      taken.add(value);
+      next++;
+      return value;
+    };
+    if (pending.length) {
+      const ownerName = String(G.UID_OWNER_USERNAME || '').toLowerCase();
+      const owner = pending.find((r) => String(r.username || '').toLowerCase() === ownerName);
+      // 站长账号优先拿 0000000001（若该号还没被占用）
+      if (owner && !taken.has(G.UID_MIN)) {
+        setUid.run(G.UID_MIN, owner.id);
+        taken.add(G.UID_MIN);
+        pending.splice(pending.indexOf(owner), 1);
+      }
+      for (const row of pending) {
+        if (next > G.UID_MAX) break; // 号段用尽（理论上不会发生）
+        setUid.run(take(), row.id);
+      }
+    }
+    const maxUid = Number(db.prepare('SELECT COALESCE(MAX(uid), 0) AS m FROM users').get().m) || 0;
+    const nextUid = Math.max(maxUid + 1, G.UID_MIN);
+    db.prepare("INSERT OR REPLACE INTO kv(k, v) VALUES('next_uid', ?)").run(String(nextUid));
+    db.prepare("INSERT OR REPLACE INTO kv(k, v) VALUES(?, '1')").run(UID_MARK);
   });
 }
 

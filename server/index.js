@@ -9,7 +9,7 @@ const zlib = require('node:zlib');
 
 const G = require('./config');
 const { HttpError } = require('./errors');
-const { openDb } = require('./db');
+const { openDb, tx } = require('./db');
 const auth = require('./auth');
 const game = require('./game');
 
@@ -199,17 +199,20 @@ function validatePassword(password) {
   }
 }
 
-/** 正式账号：昵称 + 密码（PBKDF2 加盐哈希存进 users.password_hash），永久有效 */
+/** 正式账号：昵称 + 密码（PBKDF2 加盐哈希存进 users.password_hash），永久有效；同时分配唯一 UID */
 function createRegularAccount(username, password) {
   const now = Date.now();
   const passwordHash = auth.hashPassword(password);
   try {
-    const info = db
-      .prepare(
-        'INSERT INTO users(username, points, last_regen, created_at, expires_at, password_hash) VALUES(?, ?, ?, ?, ?, ?)'
-      )
-      .run(username, G.START_POINTS, now, now, 0, passwordHash);
-    return { id: Number(info.lastInsertRowid), now };
+    return tx(db, () => {
+      const uid = game.allocateUid(db);
+      const info = db
+        .prepare(
+          'INSERT INTO users(username, uid, points, last_regen, created_at, expires_at, password_hash) VALUES(?, ?, ?, ?, ?, ?, ?)'
+        )
+        .run(username, uid, G.START_POINTS, now, now, 0, passwordHash);
+      return { id: Number(info.lastInsertRowid), uid, now };
+    });
   } catch (err) {
     if (/UNIQUE/i.test(String(err && err.message))) {
       throw new HttpError(409, 'USERNAME_TAKEN', '这个昵称已经被使用了，换一个吧');

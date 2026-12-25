@@ -279,6 +279,23 @@ button {
   font-weight: 600;
 }
 
+.user-chip .user-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  line-height: 1.12;
+}
+
+/* 账号 UID：固定 10 位（UID0000000001 ~ UID2147483647），展示在昵称下方 */
+.user-chip .uid {
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  color: rgba(148, 163, 184, 0.9);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
 .tag {
   padding: 1px 6px;
   border-radius: 999px;

@@ -1,13 +1,13 @@
 {
   "name": "pixelworld",
-  "version": "1.8.0",
+  "version": "1.9.0",
   "private": true,
-  "description": "PixelWorld - 一亿 × 一亿的多人公共像素画布（32 色纯色+淡色、最大缩小 0.2×、gzip/长期缓存省流量；本机 Node.js 零依赖后端 + SQLite，经 SakuraFrp 内网穿透发布）",
+  "description": "PixelWorld - 一亿 × 一亿的多人公共像素画布（32 色纯色+淡色、账号 UID、最大缩小 0.2×、gzip/长期缓存省流量；本机 Node.js 零依赖后端 + SQLite，经 SakuraFrp 内网穿透发布）",
   "main": "server/index.js",
   "scripts": {
     "start": "node --no-warnings server/index.js",
     "dev": "node --no-warnings --watch server/index.js",
-    "test": "node --no-warnings tests/smoke.mjs",
+    "test": "node --no-warnings tests/uid-migration.mjs && node --no-warnings tests/smoke.mjs",
     "restore:d1": "node --no-warnings scripts/restore-d1-export.cjs"
   },
   "engines": {

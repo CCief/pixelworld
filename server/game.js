@@ -76,9 +76,37 @@ function pointsState(user, now) {
   };
 }
 
+/** 把 UID 数字格式化成展示用的 UID0000000001（固定 10 位，不足补零） */
+function formatUid(uid) {
+  const n = Number(uid);
+  if (!Number.isFinite(n) || n <= 0) return '';
+  return 'UID' + String(Math.trunc(n)).padStart(10, '0');
+}
+
+/**
+ * 给新注册账号分配下一个 UID（1 ~ 2147483647），号只增不减、不复用。
+ * 调用方需放在事务里（和插入 users 同一事务）。
+ */
+function allocateUid(db) {
+  const row = db.prepare("SELECT v FROM kv WHERE k = 'next_uid'").get();
+  let next = row ? Number(row.v) : 0;
+  if (!Number.isFinite(next) || next < G.UID_MIN) {
+    const maxRow = db.prepare('SELECT COALESCE(MAX(uid), 0) AS m FROM users').get();
+    next = Math.max(G.UID_MIN, (Number(maxRow.m) || 0) + 1);
+  }
+  if (next > G.UID_MAX) {
+    throw new HttpError(507, 'UID_EXHAUSTED', '账号编号已分配完，暂时无法注册新账号');
+  }
+  db.prepare("INSERT OR REPLACE INTO kv(k, v) VALUES('next_uid', ?)").run(String(next + 1));
+  return next;
+}
+
 function publicUser(user, now) {
+  const uid = Number(user.uid) || 0;
   return {
     id: user.id,
+    uid,
+    uidText: formatUid(uid),
     username: user.username,
     createdAt: user.created_at,
     expiresAt: null, // 永久有效
@@ -1718,6 +1746,8 @@ module.exports = {
   listTasks,
   claimTask,
   publicUser,
+  allocateUid,
+  formatUid,
   pointsState,
   accruePoints,
   loadInventory,

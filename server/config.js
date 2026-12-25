@@ -202,6 +202,11 @@ module.exports = {
   PROTECT,
   REGION_SIZE,
 
+  // 账号 UID：从 0000000001 开始递增分配，最大 2147483647（32 位有符号整数上限）
+  UID_MIN: 1,
+  UID_MAX: 2_147_483_647,
+  UID_OWNER_USERNAME: 'CCief', // 站长账号固定在 UID 0000000001
+
   // 经济系统
   START_POINTS: 20, // 新账号初始积分
   REGEN_INTERVAL_MS: 15_000, // 每 15 秒 +1 积分（离线也累积，上限为止）

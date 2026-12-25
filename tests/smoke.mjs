@@ -182,6 +182,17 @@ try {
     ok('new account: 20 points, no isTemp field, empty inventory', regA.data.user.points === 20 && regA.data.user.isTemp === undefined && regA.data.user.expiresAt === null && JSON.stringify(regA.data.user.inventory) === '{}', regA.data.user);
     ok('register response leaks no password data', !('password_hash' in regA.data.user) && !JSON.stringify(regA.data).includes('pbkdf2'));
 
+    // UID：新账号从 0000000001 起顺序分配，10 位补零且全局唯一
+    const uidA = regA.data.user.uid;
+    const uidB = regB.data.user.uid;
+    ok('register assigns numeric uid in 1..2147483647', Number.isInteger(uidA) && uidA >= 1 && uidA <= 2147483647, regA.data.user);
+    ok('uidText is UID + 10 digits', regA.data.user.uidText === 'UID' + String(uidA).padStart(10, '0') && /^UID\d{10}$/.test(regA.data.user.uidText), regA.data.user.uidText);
+    ok('uid increments per new account', uidB > uidA, { uidA, uidB });
+    const meA = await call('GET', '/api/me', { token: tokenA });
+    ok('/api/me returns same uid', meA.status === 200 && meA.data.user.uid === uidA && meA.data.user.uidText === regA.data.user.uidText, meA.data.user);
+    const loginUid = await call('POST', '/api/account/login', { body: { username: `B_${suffix}`, password: PASSWORD } });
+    ok('login returns same uid', loginUid.status === 200 && loginUid.data.user.uid === uidB, loginUid.data.user);
+
     const missName = await call('POST', '/api/account/register', { body: { username: '', password: PASSWORD } });
     ok('register requires nickname', missName.status === 400 && missName.data.error.code === 'INVALID_USERNAME', missName.data);
     const shortName = await call('POST', '/api/account/register', { body: { username: 'a', password: PASSWORD } });

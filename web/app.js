@@ -1235,11 +1235,20 @@
         h('div', { class: 'points-main' }, h('span', { class: 'points-label' }, '积分'), h('strong', { id: 'pointsValue' }, formatNum(state.points))),
         h('span', { class: 'regen', id: 'regenText' }, '')
       );
+      const uidText = state.me.uidText || (state.me.uid ? 'UID' + String(state.me.uid).padStart(10, '0') : '');
       const chip = h(
         'div',
-        { class: 'user-chip', title: '账号 · 可用昵称和密码在任意设备登录' },
+        {
+          class: 'user-chip',
+          title: `账号${uidText ? ' · ' + uidText : ''} · 可用昵称和密码在任意设备登录`,
+        },
         h('span', { class: 'avatar', 'aria-hidden': 'true' }, (state.me.username || '?').slice(0, 1)),
-        h('span', { class: 'username' }, state.me.username)
+        h(
+          'span',
+          { class: 'user-meta' },
+          h('span', { class: 'username' }, state.me.username),
+          uidText ? h('span', { class: 'uid', id: 'myUid' }, uidText) : null
+        )
       );
       area.append(
         pill,
@@ -1353,7 +1362,7 @@
       acceptAuth(
         res,
         isRegister
-          ? `账号「${res.user.username}」注册成功，赠送 ${startPoints} 积分！`
+          ? `账号「${res.user.username}」注册成功${res.user.uidText ? `，你的编号是 ${res.user.uidText}` : ''}，赠送 ${startPoints} 积分！`
           : `欢迎回来，${res.user.username}！`
       );
     } catch (err) {
@@ -2306,6 +2315,7 @@
     if (vouchers) invParts.push(`区域保护券×${vouchers}`);
     if (activeProt) invParts.push(`生效中保护×${activeProt}`);
     line.textContent =
+      (state.me.uidText ? `账号 ${state.me.uidText} · ` : '') +
       `我的数据：${s.pixels} 个像素 · ${s.shields} 层护盾 · ${formatNum(state.points)} 积分` + (invParts.length ? ` · 道具：${invParts.join('、')}` : '');
   }
 
