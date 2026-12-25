@@ -153,7 +153,9 @@ module.exports = {
   PAINT_COST: 1, // 绘制 / 改色 / 冲击护盾，每次消耗 1 积分
   SHIELD_COST: 1, // 给已有像素增加 1 层护盾消耗 1 积分
 
-  // 查询限制
-  MAX_CHUNK_META: 20_000, // 一次 meta 查询最多返回的非空区块数
+  // 查询限制（保护 D1 免费额度：单次同步只允许很小的读取量）
+  MAX_CHUNK_META: 1024, // 一次 meta 查询最多返回的非空区块数（= MAX_META_SPAN_CHUNKS²）
   MAX_CHUNK_KEYS: 64, // 一次区块数据请求最多包含的区块数
+  SECTOR_CHUNKS: 16, // 16×16 个区块（1024×1024 像素）组成一个扇区，用于判断视野内是否有变化
+  MAX_META_SPAN_CHUNKS: 32, // 单次同步最多覆盖的区块跨度；超出时服务器只取视野中心这一块（truncated）
 };

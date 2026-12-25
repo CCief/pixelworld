@@ -87,6 +87,7 @@ const limitRegister = createLimiter(60, 60 / 3600); // 注册：每小时 60 个
 const limitWrite = createLimiter(240, 6); // 写操作（绘制/商店/任务）：突发 240 次，之后每秒 6 次 / IP
 const limitActivity = createLimiter(120, 2); // 活动上报：突发 120 次，之后每秒 2 次 / IP
 const limitLogin = createLimiter(20, 20 / 60); // 正式账号登录：突发 20 次，之后每 3 秒 1 次 / IP
+const limitSync = createLimiter(300, 6); // 同步轮询：突发 300 次，之后每秒 6 次 / IP（正常客户端约每 4 秒 1 次）
 
 // ---------------------------------------------------------------------------
 // 账号（只保留正式账号：昵称 + 密码）
@@ -199,6 +200,9 @@ async function handleRequest(request, env, url) {
 
   if (route === 'GET /api/meta') return json(200, game.getMeta());
 
+  // chunks / sectors 索引表：旧库首次访问时自动补建 + 回填（幂等，每个实例只检查一次）
+  await game.ensureCanvasTables(db);
+
   // 账号注册（昵称 + 密码，之后可在任意设备登录）；临时登录已移除
   if (route === 'POST /api/account/register') {
     const body = await readJson(request);
@@ -308,6 +312,7 @@ async function handleRequest(request, env, url) {
   }
 
   if (route === 'POST /api/sync') {
+    if (!limitSync(ip)) throw new HttpError(429, 'RATE_LIMITED', '刷新太频繁，请稍后再试');
     const body = await readJson(request, 64 * 1024);
     const bbox = parseBBoxValues(body);
     const sync = await game.syncView(db, {
@@ -315,13 +320,13 @@ async function handleRequest(request, env, url) {
       cx: typeof body.cx === 'number' && Number.isFinite(body.cx) ? body.cx : undefined,
       cy: typeof body.cy === 'number' && Number.isFinite(body.cy) ? body.cy : undefined,
       have: body.have,
+      rev: typeof body.rev === 'number' && Number.isFinite(body.rev) ? body.rev : undefined,
+      sig: typeof body.sig === 'number' && Number.isFinite(body.sig) ? body.sig : undefined,
+      view: typeof body.view === 'string' ? body.view : undefined,
+      bootstrap: body.bootstrap === true,
     });
-    const out = {
-      chunkMeta: sync.chunkMeta,
-      chunks: sync.chunks,
-      truncated: sync.truncated,
-      more: sync.more,
-    };
+    // sync 可能是 { unchanged:true, rev, sig }（省额度快路径），也可能是完整快照
+    const out = { ...sync };
     if (body.bootstrap) {
       out.meta = game.getMeta();
       const token = bearerToken(request);
@@ -360,6 +365,18 @@ export async function onRequest(context) {
   } catch (err) {
     if (err instanceof HttpError) {
       return json(err.status, { error: { code: err.code, message: err.message } });
+    }
+    const raw = String((err && err.message) || err || '');
+    // Cloudflare D1 免费版每天 500 万行读取 / 10 万行写入；超额后当天所有查询都会失败（错误码 7500）
+    if (/free tier|daily row (read|write)|\b7500\b|exceeded.*limit/i.test(raw)) {
+      console.error('[pixelworld d1 quota]', raw.slice(0, 300));
+      return json(503, {
+        error: {
+          code: 'DB_QUOTA',
+          message:
+            '今日数据库免费额度已用完（Cloudflare D1 免费版每天 500 万行读取）。额度会在每天北京时间 08:00 重置，到时刷新页面即可恢复。',
+        },
+      });
     }
     console.error('[pixelworld worker error]', err && err.stack ? err.stack : err);
     return json(500, { error: { code: 'INTERNAL', message: '服务器开小差了，请稍后再试' } });

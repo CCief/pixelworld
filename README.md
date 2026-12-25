@@ -2,7 +2,7 @@
 
 一张 **100,000,000 × 100,000,000** 的公共像素画布（坐标 `0 ~ 99,999,999`，共 16 种颜色）。
 注册账号（昵称 + 密码）后，用积分控制任意像素、给像素叠加护盾/屏障，还可以在商店买道具和线画笔。
-当前版本 `1.3.0`。
+当前版本 `1.4.0`。
 
 - **当前架构：全云端** —— 前端静态页面 + 后端接口 + 数据库都在 Cloudflare，免费额度内运行，**不需要开着自己的电脑**，全球玩家就近访问边缘节点。
 - **只有一个入口：账号（昵称 + 密码）**。v1.3.0 已**删除临时登录 / 临时体验**（`POST /api/register` 已移除，旧临时账号无法再登录，数据仍保留在库里）。
@@ -18,13 +18,37 @@
                         │  D1 绑定 env.DB
                         ▼
                    Cloudflare D1 数据库 pixelworld-db（APAC）
-                   users / sessions / pixels / kv / user_stats / user_daily / task_claims
-                   / user_regions / inventory（_guard 仅用于写入并发保护）
+                   users / sessions / pixels / chunks / sectors / kv / user_stats / user_daily
+                   / task_claims / user_regions / inventory（_guard 仅用于写入并发保护）
 ```
 
 ---
 
-## 本版（1.3.0）新内容
+## 本版（1.4.0）新内容：修复 D1 免费读取额度被轮询打爆
+
+**事故**：线上全部接口返回 HTTP 500（前端提示「无法连接后端服务（HTTP 500）」）。原因是 Cloudflare D1 免费版**每天 500 万行读取**被用光（错误码 7500），当天所有查询/写入都会被拒绝，直到 **北京时间次日 08:00**（= UTC 0 点）额度重置。
+
+**根因**：旧版 `/api/sync` 每次轮询（每 4 秒 × 每个在线玩家）都执行
+`SELECT cx, cy, MAX(rev) FROM pixels WHERE cx BETWEEN … AND cy BETWEEN … GROUP BY cx, cy`，
+会**扫描视野内全部像素行**；且缩放到很远时视野覆盖成千上万个区块（上限 20000 个），前端还会因 `more:true` 连续重新拉取，一次缩小就能在几分钟内烧掉几百万行读取。积少成多后当天额度耗尽。
+
+**修复（本版）**：
+
+| 改动 | 说明 |
+| --- | --- |
+| `chunks` 索引表 | 每个非空区块一行 `(cx, cy, rev, updated_at)`，写入像素时在同一个 batch 里 upsert；区块 meta 查询从「扫描视野内全部像素行」变成「读视野内每个区块 1 行」 |
+| `sectors` 签名表 | 每 16×16 个区块（1024×1024 像素）一行 `(sx, sy, rev)`；全局 rev 变了先读视野内 1~9 行扇区，判断「自家视野内是否真的有改动」 |
+| `unchanged` 快路径 | 客户端轮询带上 `rev / sig / view`：没变化时服务器只读 `kv` 1 行就返回 `{unchanged:true, rev, sig}`；只有别处改动（视野内签名不变）时读 `kv` + 扇区几行；确认视野内有改动才读区块行与像素数据 |
+| 视野收敛 | 客户端最小缩放限制为「视野最多横跨 16×16 个区块（1024×1024 像素）」；服务器把任何超过 32 区块跨度的请求收敛到视野中心（`truncated:true`），`MAX_CHUNK_META` 20000 → 1024 |
+| 限流 | `/api/sync` 每 IP 突发 300 次 / 之后每秒 6 次；客户端失败后指数退避（2s → 60s 上限），不再猛刷 |
+| 友好报错 | D1 额度/限制类错误统一映射为 HTTP 503 `DB_QUOTA`，前端横幅直接显示「今日数据库免费额度已用完，明天 08:00 重置」而不是笼统的 500 |
+| 自动建表 | 云端 `ensureCanvasTables()` 在每个 Worker 实例首次请求时自动补建并回填 `chunks / sectors`（幂等），所以即使没手工执行迁移 SQL，额度重置后第一个请求就能自愈 |
+
+> 代价：**不能再缩放到看清整张地图的超远视角**（最多看到约 1024×1024 像素的范围）。旧版远视角本来就只显示前 20000 个区块且会拖垮数据库，实际可用性很低。
+
+---
+
+## 历史版本（1.3.0）内容
 
 | 需求 | 实现 |
 | --- | --- |
@@ -42,7 +66,7 @@
 
 | 内容 | 存放位置 | 说明 |
 | --- | --- | --- |
-| 账号、积分、像素、护盾/屏障、会话令牌、任务进度、背包、探索区域 | **Cloudflare D1** 数据库 `pixelworld-db` | 表：`users` / `sessions` / `pixels` / `kv` / `user_stats` / `user_daily` / `task_claims` / `user_regions` / `inventory`；`_guard` 仅用于写入并发保护 |
+| 账号、积分、像素、护盾/屏障、会话令牌、任务进度、背包、探索区域 | **Cloudflare D1** 数据库 `pixelworld-db` | 表：`users` / `sessions` / `pixels` / `chunks` / `sectors` / `kv` / `user_stats` / `user_daily` / `task_claims` / `user_regions` / `inventory`；`_guard` 仅用于写入并发保护。`chunks / sectors` 只是 `pixels` 的索引（可从 `pixels` 重建） |
 | 当前登录凭据 | 浏览器 `localStorage["pw_token"]` | 刷新/重开浏览器自动恢复；退出只注销当前设备，正式账号随时可用昵称密码重新登录 |
 | 后端地址（可选覆盖） | `web/config.js` 的 `window.PIXELWORLD_API_BASE`，或浏览器 `localStorage["pw_api_base"]` | 当前指向 `https://pixelworld-canvas.pages.dev`（末尾不要加斜杠） |
 | 静态页面（HTML/CSS/JS） | Cloudflare Pages（`web/`）+ GitHub Pages（`web/`） | 只有代码，无玩家数据 |
@@ -141,6 +165,17 @@ npx wrangler d1 export pixelworld-db --remote --output backup.sql
 
 `cloudflare/schema.sql` 已同步为全新环境的完整建表语句。旧临时账号行仍留在 `users`（其像素/数据不丢），但无法再登录、其昵称仍被占用；如需释放昵称或清理临时账号需手工处理（注意 `pixels.owner_id` 外键关联）。
 
+### 2026-12-25 线上 D1 增量迁移（chunks / sectors）
+
+`cloudflare/migrations/2026-12-25-chunks-sectors.sql`：新建 `chunks`、`sectors` 并从 `pixels` 回填。
+
+- **不手工执行也能用**：Pages Functions 里的 `ensureCanvasTables()` 会在每个 Worker 实例首个请求时检测并自动建表 + 回填（`CREATE TABLE IF NOT EXISTS` + `INSERT OR IGNORE … SELECT …`，幂等），所以 D1 额度重置后的第一个请求会自愈。
+- 若想手工执行（例如额度重置后立即执行，避免首个请求触发回填耗时）：
+  `npx wrangler d1 execute pixelworld-db --remote --file=cloudflare/migrations/2026-12-25-chunks-sectors.sql`
+- 校验回填结果：
+  `npx wrangler d1 execute pixelworld-db --remote --command "SELECT (SELECT COUNT(*) FROM pixels) AS pixels, (SELECT COUNT(*) FROM chunks) AS chunks, (SELECT COUNT(*) FROM sectors) AS sectors"`
+- 这两张表只是索引，损坏/漏数据时可以 `DELETE FROM chunks; DELETE FROM sectors;` 后重新执行迁移文件里的两条 `INSERT … SELECT` 重建。
+
 ### D1 写入并发保护（实现细节）
 
 D1 没有交互式事务，所以写操作采用「乐观并发 + `_guard` 断言」：
@@ -153,9 +188,9 @@ D1 没有交互式事务，所以写操作采用「乐观并发 + `_guard` 断�
 要求 **Node.js >= 22.5**（自带 `node:sqlite`，零 npm 依赖；仅 `wrangler` 是 devDependency）。
 
 ```bash
-npm start            # http://localhost:8787 ，读写 data/pixelworld.db（启动时自动为旧库补齐新列）
+npm start            # http://localhost:8787 ，读写 data/pixelworld.db（启动时自动为旧库补齐新列并回填 chunks/sectors）
 npm run dev          # 改服务端代码自动重启
-npm test             # 165 项 API 冒烟测试（自动起 Node 后端 + 临时库）
+npm test             # 178 项 API 冒烟测试（自动起 Node 后端 + 临时库）
 ```
 
 本地模拟 Cloudflare（D1）验证：
@@ -163,7 +198,7 @@ npm test             # 165 项 API 冒烟测试（自动起 Node 后端 + 临时
 ```bash
 npx wrangler d1 execute pixelworld-db --local --file=cloudflare/schema.sql
 npx wrangler pages dev --port 8788 --ip 127.0.0.1
-SMOKE_BASE=http://127.0.0.1:8788 node tests/smoke.mjs            # 114 项（外部模式跳过直接改库的用例）
+SMOKE_BASE=http://127.0.0.1:8788 node tests/smoke.mjs            # 127 项（外部模式跳过直接改库的用例）
 SMOKE_BASE=http://127.0.0.1:8788 node tests/cloud-concurrency.mjs # 20 项并发测试
 ```
 
@@ -173,8 +208,8 @@ SMOKE_BASE=http://127.0.0.1:8788 node tests/cloud-concurrency.mjs # 20 项并发
 
 | 命令 | 说明 |
 | --- | --- |
-| `npm test` | 本地 Node 后端 165 项 API 测试（账号/登录、绘制/护盾/屏障、商店/道具、线画笔、随机日常、连续签到、活动统计、积分上限、每日重置、静态文件等） |
-| `SMOKE_BASE=https://pixelworld-canvas.pages.dev node tests/smoke.mjs` | 对已部署环境跑同一套测试（云端 114 项，跳过需直接改 SQLite 的 51 项；会建测试账号并写像素，别频繁跑） |
+| `npm test` | 本地 Node 后端 178 项 API 测试（账号/登录、绘制/护盾/屏障、商店/道具、线画笔、随机日常、连续签到、活动统计、积分上限、每日重置、同步快路径 `unchanged`/扇区签名/视野收敛、静态文件等） |
+| `SMOKE_BASE=https://pixelworld-canvas.pages.dev node tests/smoke.mjs` | 对已部署环境跑同一套测试（云端 127 项，跳过需直接改 SQLite 的用例；会建测试账号并写像素，别频繁跑） |
 | `SMOKE_BASE=http://127.0.0.1:8788 node tests/cloud-concurrency.mjs` | 20 项并发测试：30 并发落笔恰好 20 成功、抢同一格、64 区块 key、并发领签到只成功一次、24 并发买 1 积分护盾恰好 20 次成功、8 并发活动不丢在线秒数、活动+领取并发合并不丢统计 |
 
 ---
@@ -204,7 +239,7 @@ functions/               ★ Cloudflare Pages Functions 后端（生产环境跑
 server/                  本地 Node 后端（功能等价，可用 npm start 离线/局域网玩）
   index.js / game.js / auth.js / db.js / config.js / errors.js
 cloudflare/schema.sql    D1 完整建表语句（含 _guard）
-cloudflare/migrations/   线上 D1 增量迁移 SQL
+cloudflare/migrations/   线上 D1 增量迁移 SQL（2026-12-24 任务/商店；2026-12-25 chunks/sectors 索引）
 scripts/make-d1-seed.cjs 把 data/pixelworld.db 导出成 D1 种子 SQL（输出 cloudflare/seed.sql，已 gitignore）
 wrangler.toml            Cloudflare Pages 项目 + D1 绑定配置
 tests/smoke.mjs          API 冒烟测试
@@ -231,7 +266,7 @@ data/                    本地 Node 模式与迁移前快照（已 .gitignore�
 | POST | `/api/shop/use` | `{itemId, x, y}`；给自己的像素使用护盾/厚护盾/屏障（不扣积分），返回 `{type:'item_used', pixel, chunkRev, inventory, points, ...}` |
 | GET | `/api/tasks` | 5 个每日任务（1 签到 + 4 随机）+ 16 个成就，含 `progress/target/reward/unit/claimed/claimable` |
 | POST | `/api/tasks/claim` | `{id}`；领取奖励，返回 `{task, reward, gained, capped, points, list}`；未完成 400 `TASK_NOT_DONE`、已领 409 `ALREADY_CLAIMED`、满仓 400 `POINTS_FULL` |
-| POST | `/api/sync` | `{x1,y1,x2,y2,cx,cy,have?}` → 视野区块 meta + 缺失/过期区块像素（每像素 8 元组 `[lx,ly,color,shields,ownerId,ownerName,barrier,barrierExpires]`）；`bootstrap:true` 附带 `meta / user(含 inventory) / tasks` |
+| POST | `/api/sync` | `{x1,y1,x2,y2,cx,cy,have?,rev?,sig?,view?,bootstrap?}` → 视野区块 meta + 缺失/过期区块像素（每像素 8 元组 `[lx,ly,color,shields,ownerId,ownerName,barrier,barrierExpires]`），并带 `rev`（全局最新版本）与 `sig`（视野内扇区签名）；同一视野且无变化时返回 `{unchanged:true, rev, sig}`（省额度快路径）。`bootstrap:true` 附带 `meta / user(含 inventory) / tasks` |
 | GET | `/api/chunks/meta?x1&y1&x2&y2` | 视野内非空区块及版本号（兼容保留） |
 | GET | `/api/chunks/data?keys=cx,cy;cx,cy` | 区块像素数据（兼容保留） |
 
@@ -241,7 +276,9 @@ data/                    本地 Node 模式与迁移前快照（已 .gitignore�
 
 - **首屏一次请求**：`/api/sync` + `bootstrap:true` 一次返回账号、世界参数、当前视野像素、任务进度与背包。
 - **乐观更新**：绘制/加护盾/用道具/画直线先在本地落色、扣分、更新背包并重绘，界面立即响应；后端确认后校正，失败回滚并提示。
-- **轮询合并 + 写入优先**：每 4 秒只发 1 个 `/api/sync`，有未完成写入时暂停轮询；积分恢复倒计时本地推进。
+- **轮询合并 + 写入优先**：每 4 秒只发 1 个 `/api/sync`，有未完成写入时暂停轮询；积分恢复倒计时本地推进。轮询带 `rev / sig / view`：没变化时服务器只读 1 行 `kv` 返回 `unchanged`；别处改动而自家视野签名未变时也只读几行扇区；只有视野内真的变了才回完整快照。
+- **视野上限**：最小缩放保证视野最多横跨 16×16 个区块（1024×1024 像素），窗口尺寸变化时也会自动重新夹紧；服务器端另有 32 区块跨度的硬收敛（超出返回 `truncated:true`）。
+- **出错退避**：请求失败时轮询间隔指数退避（2s → 60s），横幅显示服务器给的错误原因（如 `DB_QUOTA` 今日额度用完）；恢复成功后自动清零。
 - **活动上报**：每 2 秒累计在线秒数，约每 15 秒或切换探索区域时 `POST /api/activity`（页面隐藏时 keepalive 补报），随后刷新任务进度。
 - **商店/任务抽屉**：右上角按钮带可领取角标；抽屉保持打开时仍可在画布上操作。
 - **线画笔**：工具栏「线画笔」未购买时带「未购买」标记并引导去商店；选中后第一次点击定起点，移动鼠标时在 canvas 上实时绘制预览（白/青锚点、半透明目标色、橙色=会击中护盾/屏障、灰色=同色跳过、红色虚线=超过 256 格），提示栏同步显示格数/预计消耗；第二次点击落笔，Esc/右键取消。
@@ -251,7 +288,7 @@ data/                    本地 Node 模式与迁移前快照（已 .gitignore�
 ## 已知限制与安全提示
 
 - **中国大陆直连 Cloudflare** 可能握手较慢（实测直连约 1~2 秒，走代理约 0.8 秒）；海外玩家体验更好。若需照顾无代理的国内朋友，可加香港/新加坡轻量服务器中转。
-- **Cloudflare 免费额度**：Pages Functions 10 万请求/天，D1 500 万行读/天、10 万行写/天。活动上报约每 15 秒 1 次写入（每次 3~4 行），在线人数多时优先关注 D1 写额度，可调大上报间隔 `ACTIVITY_REPORT_SECONDS`。
+- **Cloudflare 免费额度**：Pages Functions 10 万请求/天，D1 500 万行读/天、10 万行写/天。1.4.0 的索引表 + `unchanged` 快路径把空转轮询压到每次约 1~4 行读取；若在线人数继续增长，首先会碰到 **D1 写额度**（每次落笔约 8~10 行写入；活动上报每 15 秒约 4 行），可调大 `ACTIVITY_REPORT_SECONDS`、合并活动上报，或升级 Workers Paid（$5/月，含 250 亿行读/月、5000 万行写/月）。**额度耗尽时 D1 会在 UTC 0 点（北京时间 08:00）重置**，期间接口返回 503 `DB_QUOTA`。
 - **活动指标的可信度**：在线时长、探索区域由服务端根据上报的在线秒数/视野中心统计；观察像素数、调色盘颜色位图由客户端上报（服务端只做上限与 OR/max 合并），理论上可被改包伪造——由于奖励额度不大且注册无门槛，属于可接受的取舍；若要更严格可改为完全由服务端行为推导或加验证码。
 - **随机日常按账号+日期确定性抽取**，不是真正加密随机；同一账号同一天刷新页面结果不变，跨天自动换题。
 - **旧临时账号**：删除临时登录后无法再访问，其昵称仍占用、像素仍显示；如需清理需手工处理数据库。

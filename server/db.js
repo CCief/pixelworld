@@ -3,6 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
+const G = require('./config');
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS kv (
@@ -112,6 +113,23 @@ CREATE TABLE IF NOT EXISTS inventory (
   updated_at INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (user_id, item_id)
 );
+
+-- 画布索引：让同步轮询不再扫描 pixels 表
+--   chunks  : 每个非空区块一行；sectors : 每 16×16 个区块（1024×1024 像素）一行
+CREATE TABLE IF NOT EXISTS chunks (
+  cx INTEGER NOT NULL,
+  cy INTEGER NOT NULL,
+  rev INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (cx, cy)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS sectors (
+  sx INTEGER NOT NULL,
+  sy INTEGER NOT NULL,
+  rev INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (sx, sy)
+) WITHOUT ROWID;
 `;
 
 function tableColumns(db, table) {
@@ -163,7 +181,30 @@ function openDb(file) {
   // 账号现已永久有效：把旧库里遗留的到期时间统一归零（0 = 永不过期）
   db.exec('UPDATE users SET expires_at = 0 WHERE expires_at <> 0; UPDATE sessions SET expires_at = 0 WHERE expires_at <> 0;');
   db.prepare("INSERT OR IGNORE INTO kv(k, v) VALUES('rev', '0')").run();
+  backfillCanvasIndex(db);
   return db;
+}
+
+/** 旧库升级：chunks / sectors 为空时从 pixels 回填一次（与 D1 迁移等价） */
+function backfillCanvasIndex(db) {
+  const sectorChunks = G.SECTOR_CHUNKS || 16;
+  const chunks = Number(db.prepare('SELECT COUNT(*) AS n FROM chunks').get().n) || 0;
+  const pixels = Number(db.prepare('SELECT COUNT(*) AS n FROM pixels').get().n) || 0;
+  if (chunks === 0 && pixels > 0) {
+    db.exec(
+      `INSERT OR IGNORE INTO chunks(cx, cy, rev, updated_at)
+       SELECT cx, cy, MAX(rev), MAX(updated_at) FROM pixels GROUP BY cx, cy`
+    );
+  }
+  const sectors = Number(db.prepare('SELECT COUNT(*) AS n FROM sectors').get().n) || 0;
+  const chunkCount = Number(db.prepare('SELECT COUNT(*) AS n FROM chunks').get().n) || 0;
+  if (sectors === 0 && chunkCount > 0) {
+    db.prepare(
+      `INSERT OR IGNORE INTO sectors(sx, sy, rev)
+       SELECT CAST(cx / ? AS INTEGER), CAST(cy / ? AS INTEGER), MAX(rev)
+       FROM chunks GROUP BY CAST(cx / ? AS INTEGER), CAST(cy / ? AS INTEGER)`
+    ).run(sectorChunks, sectorChunks, sectorChunks, sectorChunks);
+  }
 }
 
 /**

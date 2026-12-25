@@ -138,6 +138,7 @@ const limitRegister = createLimiter(60, 60 / 3600); // 注册（临时或正式�
 const limitWrite = createLimiter(240, 6); // 写操作（绘制/商店/任务）：突发 240 次，之后每秒 6 次 / IP
 const limitActivity = createLimiter(120, 2); // 活动上报：突发 120 次，之后每秒 2 次 / IP
 const limitLogin = createLimiter(20, 20 / 60); // 正式账号登录：突发 20 次，之后每 3 秒 1 次 / IP
+const limitSync = createLimiter(300, 6); // 同步轮询：突发 300 次，之后每秒 6 次 / IP
 
 function clientIp(req) {
   if (TRUST_PROXY) {
@@ -400,6 +401,7 @@ async function handleApi(req, res, url, pathname) {
   }
 
   if (route === 'POST /api/sync') {
+    if (!limitSync(ip)) throw new HttpError(429, 'RATE_LIMITED', '刷新太频繁，请稍后再试');
     const body = await readJson(req, 64 * 1024);
     const bbox = parseBBoxValues(body);
     const sync = game.syncView(db, {
@@ -407,13 +409,13 @@ async function handleApi(req, res, url, pathname) {
       cx: typeof body.cx === 'number' && Number.isFinite(body.cx) ? body.cx : undefined,
       cy: typeof body.cy === 'number' && Number.isFinite(body.cy) ? body.cy : undefined,
       have: body.have,
+      rev: typeof body.rev === 'number' && Number.isFinite(body.rev) ? body.rev : undefined,
+      sig: typeof body.sig === 'number' && Number.isFinite(body.sig) ? body.sig : undefined,
+      view: typeof body.view === 'string' ? body.view : undefined,
+      bootstrap: body.bootstrap === true,
     });
-    const out = {
-      chunkMeta: sync.chunkMeta,
-      chunks: sync.chunks,
-      truncated: sync.truncated,
-      more: sync.more,
-    };
+    // sync 可能是 { unchanged:true, rev, sig }（省额度快路径），也可能是完整快照
+    const out = { ...sync };
     if (body.bootstrap) {
       out.meta = game.getMeta();
       const token = bearerToken(req);

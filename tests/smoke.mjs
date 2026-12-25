@@ -279,6 +279,98 @@ try {
     ok('sync rejects reversed bbox', syncBad.status === 400 && syncBad.data.error.code === 'INVALID_BBOX', syncBad.data);
   }
 
+  // =========================================================================
+  // 同步省额度快路径（chunks / sectors 索引 + unchanged）
+  // =========================================================================
+  {
+    // 对齐到区块中心，保证 sx±2 仍在同一区块内
+    const ccx = Math.floor((70_000_000 + Math.floor(Math.random() * 1_000_000)) / CHUNK);
+    const ccy = Math.floor((70_000_000 + Math.floor(Math.random() * 1_000_000)) / CHUNK);
+    const sx = ccx * CHUNK + 32;
+    const sy = ccy * CHUNK + 32;
+    const box = { x1: sx - 100, y1: sy - 100, x2: sx + 100, y2: sy + 100, cx: sx, cy: sy };
+    const viewKey = [Math.floor(box.x1 / CHUNK), Math.floor(box.y1 / CHUNK), Math.floor(box.x2 / CHUNK), Math.floor(box.y2 / CHUNK)].join(',');
+    const key = `${ccx},${ccy}`;
+    const reg = await register(`Sync_${suffix}`);
+    ok('sync fast-path account registered', reg.status === 201, reg.data);
+    const tSync = reg.data.token;
+
+    const p1 = await call('POST', '/api/paint', { token: tSync, body: { x: sx, y: sy, color: 3 } });
+    ok('sync fast-path anchor pixel placed', p1.status === 200 && p1.data.type === 'placed' && p1.data.chunkRev > 0, p1.data);
+    const rev1 = p1.data.chunkRev;
+
+    const s1 = await call('POST', '/api/sync', { token: tSync, body: { ...box, have: {}, rev: 0, sig: null, view: viewKey } });
+    const meta1 = s1.data && Array.isArray(s1.data.chunkMeta) ? s1.data.chunkMeta.find((c) => c[0] === ccx && c[1] === ccy) : null;
+    ok(
+      'full sync returns rev, sig and the anchored chunk with its rev',
+      s1.status === 200 && !s1.data.unchanged && typeof s1.data.rev === 'number' && s1.data.rev >= rev1 && typeof s1.data.sig === 'number' && s1.data.sig >= rev1 && !!meta1 && meta1[2] === rev1 && !!s1.data.chunks[key] && s1.data.chunks[key].pixels.length >= 1,
+      s1.data
+    );
+
+    // 1) 同一视野、全局 rev 也没变 → 只读 kv 一行，直接 unchanged
+    const s2 = await call('POST', '/api/sync', { token: tSync, body: { ...box, have: { [key]: rev1 }, rev: s1.data.rev, sig: s1.data.sig, view: viewKey } });
+    ok(
+      'same view + same rev + same sig -> unchanged (nothing changed anywhere)',
+      s2.status === 200 && s2.data.unchanged === true && s2.data.rev === s1.data.rev && s2.data.sig === s1.data.sig && s2.data.chunkMeta === undefined && s2.data.chunks === undefined,
+      s2.data
+    );
+
+    // 2) 别处（另一个扇区）有改动：全局 rev 变了但视野扇区签名没变 → 仍返回 unchanged（只是 rev 更新）
+    const far = await call('POST', '/api/paint', { token: tSync, body: { x: sx + 5000, y: sy, color: 4 } });
+    ok('far paint succeeds', far.status === 200 && far.data.type === 'placed', far.data);
+    const s3 = await call('POST', '/api/sync', { token: tSync, body: { ...box, have: { [key]: rev1 }, rev: s1.data.rev, sig: s1.data.sig, view: viewKey } });
+    ok(
+      'change outside the view: sector sig unchanged -> unchanged with newer rev',
+      s3.status === 200 && s3.data.unchanged === true && s3.data.rev > s1.data.rev && s3.data.sig === s1.data.sig,
+      s3.data
+    );
+
+    // 3) 视野内真的有改动 → 返回完整快照（新 sig、新区块 rev、新像素）
+    const near = await call('POST', '/api/paint', { token: tSync, body: { x: sx + 2, y: sy, color: 7 } });
+    ok('near paint succeeds', near.status === 200 && near.data.type === 'placed', near.data);
+    const s4 = await call('POST', '/api/sync', { token: tSync, body: { ...box, have: { [key]: rev1 }, rev: s3.data.rev, sig: s3.data.sig, view: viewKey } });
+    const meta4 = s4.data && Array.isArray(s4.data.chunkMeta) ? s4.data.chunkMeta.find((c) => c[0] === ccx && c[1] === ccy) : null;
+    ok(
+      'change inside the view -> full snapshot with newer sig and both pixels',
+      s4.status === 200 &&
+        !s4.data.unchanged &&
+        s4.data.sig > s3.data.sig &&
+        s4.data.rev >= near.data.chunkRev &&
+        !!meta4 &&
+        meta4[2] === near.data.chunkRev &&
+        !!s4.data.chunks[key] &&
+        s4.data.chunks[key].pixels.length >= 2 &&
+        s4.data.more === false,
+      s4.data
+    );
+
+    // 4) rev 相同但视野换了（view 键对不上）→ 不能走 unchanged，要返回新区块列表
+    const s5 = await call('POST', '/api/sync', { token: tSync, body: { ...box, cx: sx + 20, have: {}, rev: s4.data.rev, sig: s4.data.sig, view: '0,0,0,0' } });
+    ok(
+      'different view key forces a full snapshot even when rev matches',
+      s5.status === 200 && s5.data.unchanged === undefined && Array.isArray(s5.data.chunkMeta) && s5.data.sig === s4.data.sig,
+      s5.data
+    );
+
+    // 5) 超大视野会被服务器收敛到中心 32×32 区块内（防止修改客户端一次扫描全世界）
+    const hugeBox = await call('POST', '/api/sync', { body: { x1: 0, y1: 0, x2: 99_999_999, y2: 99_999_999, cx: 50_000_000, cy: 50_000_000, have: {} } });
+    ok('huge view is clamped server-side (truncated)', hugeBox.status === 200 && hugeBox.data.truncated === true && Array.isArray(hugeBox.data.chunkMeta), hugeBox.data);
+    const hugeMeta = await call('GET', '/api/chunks/meta?x1=0&y1=0&x2=99999999&y2=99999999');
+    const hugeHasOurs = hugeMeta.data && Array.isArray(hugeMeta.data.chunks) && hugeMeta.data.chunks.some((c) => c[0] === ccx && c[1] === ccy);
+    ok('huge meta is clamped and does not include far-away chunks', hugeMeta.status === 200 && hugeMeta.data.truncated === true && !hugeHasOurs, { n: hugeMeta.data && hugeMeta.data.chunks && hugeMeta.data.chunks.length, hugeHasOurs });
+
+    // 6) 护盾 / 道具类写入也要同步推进 chunk rev（否则加了护盾别人看不到）
+    const prot = await call('POST', '/api/protect', { token: tSync, body: { x: sx, y: sy } });
+    ok('protect bumps chunk rev', prot.status === 200 && prot.data.chunkRev > near.data.chunkRev, prot.data);
+    const s6 = await call('POST', '/api/sync', { token: tSync, body: { ...box, have: { [key]: near.data.chunkRev }, rev: s4.data.rev, sig: s4.data.sig, view: viewKey } });
+    const meta6 = s6.data && Array.isArray(s6.data.chunkMeta) ? s6.data.chunkMeta.find((c) => c[0] === ccx && c[1] === ccy) : null;
+    ok(
+      'sync after protect delivers the shielded pixel (chunk rev advanced)',
+      s6.status === 200 && !s6.data.unchanged && s6.data.sig > s4.data.sig && !!meta6 && meta6[2] === prot.data.chunkRev && !!s6.data.chunks[key] && s6.data.chunks[key].pixels.some((p) => p[0] === sx - ccx * CHUNK && p[1] === sy - ccy * CHUNK && p[3] === 1),
+      s6.data
+    );
+  }
+
   {
     const noopB = await call('POST', '/api/paint', { token: tokenB, body: { x: X, y: Y, color: 5 } });
     ok('B paints same color -> noop, free', noopB.status === 200 && noopB.data.type === 'noop' && noopB.data.charged === 0 && noopB.data.points === 20, noopB.data);

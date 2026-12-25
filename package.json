@@ -1,8 +1,8 @@
 {
   "name": "pixelworld",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "private": true,
-  "description": "PixelWorld - 一亿 × 一亿的多人公共像素画布（Cloudflare Pages + D1 云端后端，含随机日常任务、连续签到、商店道具与线画笔，另含零依赖 Node.js 本地后端）",
+  "description": "PixelWorld - 一亿 × 一亿的多人公共像素画布（Cloudflare Pages + D1 云端后端，含随机日常任务、连续签到、商店道具与线画笔，chunks/sectors 索引让同步轮询极省读取额度，另含零依赖 Node.js 本地后端）",
   "main": "server/index.js",
   "scripts": {
     "start": "node --no-warnings server/index.js",

@@ -72,6 +72,9 @@
   const MAX_ZOOM = 64;
   const POLL_MS = 4000;
   const CACHE_LIMIT = 2500;
+  // 视野最多横跨 16×16 个区块（1024×1024 像素）。旧版可以缩到 0.02 倍看整张地图，
+  // 那会让每次轮询都要扫描视野内全部像素行，把 Cloudflare D1 免费版的每日读取额度打爆。
+  const MAX_VIEW_SPAN_CHUNKS = 16;
 
   const FALLBACK_META = {
     startPoints: 20,
@@ -113,6 +116,10 @@
     hover: { inside: false, x: null, y: null },
     loadedOnce: false,
     apiFailures: 0,
+    backoffUntil: 0,
+    serverRev: 0,
+    viewSig: null,
+    sigView: '',
     tasks: null,
 
     inventory: {},
@@ -215,6 +222,7 @@
 
   function markApiOk() {
     state.apiFailures = 0;
+    state.backoffUntil = 0;
     document.body.classList.remove('api-down');
     const banner = $('banner');
     if (banner) banner.classList.add('hidden');
@@ -222,14 +230,22 @@
 
   function markApiFailure(err, initial = false) {
     state.apiFailures += 1;
+    // 失败时逐次拉长轮询间隔（最长 60 秒），避免服务器/数据库出问题时还一直在刷
+    state.backoffUntil = performance.now() + Math.min(60000, 2000 * Math.pow(2, Math.min(state.apiFailures - 1, 5)));
     if (!initial && state.loadedOnce && state.apiFailures < 2) return;
     const banner = $('banner');
     const text = $('bannerText');
     if (text) {
-      if (err && err.status && err.status !== 404) {
-        text.textContent = `无法连接后端服务（HTTP ${err.status}）。请确认后端已启动，或点击「配置后端」检查地址。`;
+      if (err && err.code === 'DB_QUOTA') {
+        text.textContent = err.message || '今日数据库免费额度已用完，请稍后再来。';
+      } else if (err && err.code === 'NETWORK') {
+        text.textContent = '无法连接后端服务，请检查网络连接，或点击「配置后端」检查地址。';
+      } else if (err && err.code === 'RATE_LIMITED') {
+        text.textContent = '操作太快，被服务器限流了，请稍等几秒再试。';
+      } else if (err && err.status && err.status !== 404) {
+        text.textContent = `后端服务暂时出错（HTTP ${err.status}）：${(err && err.message) || '请稍后再试'}。`;
       } else {
-        text.textContent = '无法连接后端服务。若前端部署在 GitHub Pages，请点击「配置后端」填写内网穿透提供的公网地址。';
+        text.textContent = `无法连接后端服务（HTTP ${(err && err.status) || '?'}）。请点击「配置后端」检查地址，或稍后重试。`;
       }
     }
     if (banner) banner.classList.remove('hidden');
@@ -263,6 +279,8 @@
     state.cssW = width;
     state.cssH = height;
     state.dpr = dpr;
+    const mz = minZoomForViewport();
+    if (state.view.zoom < mz) state.view.zoom = mz;
     requestDraw();
   }
 
@@ -411,9 +429,19 @@
     if (el) el.textContent = formatZoom(state.view.zoom);
   }
 
+  // 最小缩放：让视野最多横跨 MAX_VIEW_SPAN_CHUNKS 个区块（含可见世界坐标 ±1 区块的边距）
+  function minZoomForViewport() {
+    const chunk = CHUNK || 64;
+    const spanPx = MAX_VIEW_SPAN_CHUNKS * chunk;
+    const W = state.cssW || 1;
+    const H = state.cssH || 1;
+    const need = Math.max((W + 2 * chunk) / spanPx, (H + 2 * chunk) / spanPx);
+    return clamp(Math.max(MIN_ZOOM, need), MIN_ZOOM, MAX_ZOOM);
+  }
+
   function zoomAt(sx, sy, nextZoom) {
     const z = state.view.zoom;
-    const nz = clamp(nextZoom, MIN_ZOOM, MAX_ZOOM);
+    const nz = clamp(nextZoom, minZoomForViewport(), MAX_ZOOM);
     if (nz === z) return;
     const W = state.cssW;
     const H = state.cssH;
@@ -689,6 +717,14 @@
     applyChunkData(res.chunks || {});
   }
 
+  // 视野对应的区块范围键（与服务端 clampChunkBox / chunkBoxKey 的格式一致：cx1,cy1,cx2,cy2）
+  function chunkBoxKeyOf(bbox) {
+    const c = CHUNK || 64;
+    return (
+      Math.floor(bbox.x1 / c) + ',' + Math.floor(bbox.y1 / c) + ',' + Math.floor(bbox.x2 / c) + ',' + Math.floor(bbox.y2 / c)
+    );
+  }
+
   async function refreshView() {
     if (!state.meta) return;
     if (pendingWrites > 0) {
@@ -699,14 +735,19 @@
       refreshAgain = true;
       return;
     }
+    if (performance.now() < state.backoffUntil) return;
     refreshInFlight = true;
     try {
       const bbox = visibleWorldBBox();
+      const viewKey = chunkBoxKeyOf(bbox);
       const have = {};
       for (const [key, ch] of chunkCache) {
         if (chunkMeta.has(key)) have[key] = ch.rev;
       }
-      // 一次往返同时拿到视野内区块 meta 和缺失的像素数据
+      // 一次往返同时拿到视野内区块 meta 和缺失的像素数据。
+      // 带上 rev / sig / view 后，如果这一格视野内没有新变化，服务器只回 { unchanged: true }，
+      // 只读 1~4 行数据库就够（旧版每次轮询要扫视野内全部像素行，会把 D1 免费额度打爆）。
+      const canUseSig = state.sigView === viewKey && state.viewSig !== null;
       const res = await api('/api/sync', {
         method: 'POST',
         body: {
@@ -717,6 +758,9 @@
           cx: state.view.cx,
           cy: state.view.cy,
           have,
+          rev: state.serverRev,
+          sig: canUseSig ? state.viewSig : null,
+          view: canUseSig ? viewKey : null,
         },
       });
       if (pendingWrites > 0) {
@@ -724,11 +768,30 @@
         refreshAgain = true;
         return;
       }
+      if (res && res.unchanged) {
+        if (typeof res.rev === 'number') state.serverRev = res.rev;
+        if (typeof res.sig === 'number') {
+          state.viewSig = res.sig;
+          state.sigView = viewKey;
+        }
+        state.loadedOnce = true;
+        markApiOk();
+        return;
+      }
       applySyncPayload(res);
+      if (typeof res.rev === 'number') state.serverRev = res.rev;
       if (res.truncated) {
         throttledWarn('当前视野内像素块过多，只显示了部分内容，放大后可查看全部');
       }
-      if (res.more) refreshAgain = true;
+      if (res.more) {
+        // 还有没拉完的区块：下一轮必须拿完整名单，不能走 unchanged 快路径
+        refreshAgain = true;
+        state.viewSig = null;
+        state.sigView = '';
+      } else if (typeof res.sig === 'number') {
+        state.viewSig = res.sig;
+        state.sigView = viewKey;
+      }
 
       state.loadedOnce = true;
       markApiOk();
@@ -2555,7 +2618,7 @@
     }
     state.view.cx = x + 0.5;
     state.view.cy = y + 0.5;
-    state.view.zoom = clamp(Math.max(state.view.zoom, 8), MIN_ZOOM, MAX_ZOOM);
+    state.view.zoom = clamp(Math.max(state.view.zoom, 8), minZoomForViewport(), MAX_ZOOM);
     updateZoomLabel();
     updateHover();
     requestDraw();
@@ -2716,10 +2779,18 @@
         if (res.tasks) state.tasks = res.tasks;
       }
       applySyncPayload(res);
+      if (typeof res.rev === 'number') state.serverRev = res.rev;
       if (res.truncated) {
         throttledWarn('当前视野内像素块过多，只显示了部分内容，放大后可查看全部');
       }
-      if (res.more) setTimeout(() => refreshView(), 80);
+      if (res.more) {
+        state.viewSig = null;
+        state.sigView = '';
+        setTimeout(() => refreshView(), 80);
+      } else if (typeof res.sig === 'number') {
+        state.viewSig = res.sig;
+        state.sigView = chunkBoxKeyOf(bbox);
+      }
       state.loadedOnce = true;
       markApiOk();
       resetActivityTracking();

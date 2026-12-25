@@ -637,6 +637,7 @@ function useItem(db, userId, itemId, x, y) {
     db.prepare(
       'UPDATE pixels SET shields = ?, barrier = ?, barrier_expires = ?, updated_at = ?, rev = ? WHERE x = ? AND y = ?'
     ).run(shields, barrier, barrierExpires, now, rev, x, y);
+    touchChunkIndex(db, [[Math.floor(x / G.CHUNK_SIZE), Math.floor(y / G.CHUNK_SIZE), rev]], now);
     db.prepare('UPDATE inventory SET qty = ?, updated_at = ? WHERE user_id = ? AND item_id = ?').run(
       qty - 1,
       now,
@@ -671,6 +672,36 @@ function bumpRev(db) {
   const next = (Number(row.v) || 0) + 1;
   db.prepare("UPDATE kv SET v = ? WHERE k = 'rev'").run(String(next));
   return next;
+}
+
+/**
+ * 更新画布索引 chunks / sectors（与像素写入在同一事务里）。
+ * entries: [[cx, cy, rev], ...]；rev 是这次写入用的（递增的）全局 rev。
+ * 同步轮询靠它避免扫描 pixels 表（D1 免费额度保护）。
+ */
+function touchChunkIndex(db, entries, now) {
+  const chunks = new Map();
+  const sectors = new Map();
+  for (const [cx, cy, rev] of entries) {
+    const ck = cx + ',' + cy;
+    const pc = chunks.get(ck);
+    if (!pc || rev > pc.rev) chunks.set(ck, { cx, cy, rev });
+    const sx = Math.floor(cx / G.SECTOR_CHUNKS);
+    const sy = Math.floor(cy / G.SECTOR_CHUNKS);
+    const sk = sx + ',' + sy;
+    const ps = sectors.get(sk);
+    if (!ps || rev > ps.rev) sectors.set(sk, { sx, sy, rev });
+  }
+  const upChunk = db.prepare(
+    `INSERT INTO chunks(cx, cy, rev, updated_at) VALUES(?, ?, ?, ?)
+     ON CONFLICT(cx, cy) DO UPDATE SET rev = MAX(chunks.rev, excluded.rev), updated_at = excluded.updated_at`
+  );
+  for (const c of chunks.values()) upChunk.run(c.cx, c.cy, c.rev, now);
+  const upSector = db.prepare(
+    `INSERT INTO sectors(sx, sy, rev) VALUES(?, ?, ?)
+     ON CONFLICT(sx, sy) DO UPDATE SET rev = MAX(sectors.rev, excluded.rev)`
+  );
+  for (const s of sectors.values()) upSector.run(s.sx, s.sy, s.rev);
 }
 
 function validatePixelCoords(x, y) {
@@ -836,6 +867,7 @@ function paintPixel(db, userId, x, y, color) {
          WHERE x = ? AND y = ?`
       ).run(color, userId, tr.shields, tr.barrier, tr.barrierExpires, now, rev, x, y);
     }
+    touchChunkIndex(db, [[cx, cy, rev]], now);
 
     savePoints(db, user);
     const stats = loadStats(db, userId);
@@ -881,6 +913,7 @@ function protectPixel(db, userId, x, y) {
       x,
       y
     );
+    touchChunkIndex(db, [[Math.floor(x / G.CHUNK_SIZE), Math.floor(y / G.CHUNK_SIZE), rev]], now);
     savePoints(db, user);
 
     const stats = loadStats(db, userId);
@@ -986,6 +1019,7 @@ function paintLine(db, userId, x1, y1, x2, y2, color) {
     const stats = loadStats(db, userId);
     const daily = loadDaily(db, userId, dayKey(now));
     const chunkRevs = {};
+    const indexEntries = [];
     const insertStmt = db.prepare(
       `INSERT INTO pixels(x, y, cx, cy, color, owner_id, shields, barrier, barrier_expires, updated_at, rev)
        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
@@ -1011,8 +1045,10 @@ function paintLine(db, userId, x1, y1, x2, y2, color) {
       }
       const k = cx + ',' + cy;
       chunkRevs[k] = Math.max(chunkRevs[k] || 0, rev);
+      indexEntries.push([cx, cy, rev]);
       applyPaintStats(stats, daily, tr, color);
     }
+    touchChunkIndex(db, indexEntries, now);
     db.prepare("UPDATE kv SET v = ? WHERE k = 'rev'").run(String(rev));
     savePoints(db, user);
     saveStats(db, stats, now);
@@ -1038,25 +1074,64 @@ function paintLine(db, userId, x1, y1, x2, y2, color) {
 // 区块查询（前端只拉取视野内非空区块，天然支持稀疏的亿级画布）
 // ---------------------------------------------------------------------------
 
-function getChunkMeta(db, x1, y1, x2, y2) {
-  const cx1 = Math.floor(x1 / G.CHUNK_SIZE);
-  const cy1 = Math.floor(y1 / G.CHUNK_SIZE);
-  const cx2 = Math.floor(x2 / G.CHUNK_SIZE);
-  const cy2 = Math.floor(y2 / G.CHUNK_SIZE);
+/** 把视野收敛到最多 MAX_META_SPAN_CHUNKS × MAX_META_SPAN_CHUNKS 个区块（超出时取视野中心区域） */
+function clampChunkBox(x1, y1, x2, y2) {
+  const last = G.CHUNKS_PER_AXIS - 1;
+  const span = G.MAX_META_SPAN_CHUNKS;
+  const fit = (a, b) => {
+    let c1 = Math.min(Math.max(Math.floor(a / G.CHUNK_SIZE), 0), last);
+    let c2 = Math.min(Math.max(Math.floor(b / G.CHUNK_SIZE), 0), last);
+    if (c2 < c1) {
+      const t = c1;
+      c1 = c2;
+      c2 = t;
+    }
+    let cut = false;
+    if (c2 - c1 + 1 > span) {
+      cut = true;
+      const mid = Math.floor((c1 + c2) / 2);
+      c1 = Math.min(Math.max(mid - Math.floor(span / 2), 0), last - span + 1);
+      c2 = c1 + span - 1;
+    }
+    return [c1, c2, cut];
+  };
+  const [cx1, cx2, cutX] = fit(x1, x2);
+  const [cy1, cy2, cutY] = fit(y1, y2);
+  return { cx1, cy1, cx2, cy2, truncated: cutX || cutY };
+}
+
+function chunkBoxKey(box) {
+  return box.cx1 + ',' + box.cy1 + ',' + box.cx2 + ',' + box.cy2;
+}
+
+/** 视野内扇区的最大 rev：任何位于视野内的像素改动都会让这个值变大 */
+function sectorSigOf(db, box) {
+  const s = G.SECTOR_CHUNKS;
+  const row = db
+    .prepare('SELECT MAX(rev) AS rev FROM sectors WHERE sx BETWEEN ? AND ? AND sy BETWEEN ? AND ?')
+    .get(Math.floor(box.cx1 / s), Math.floor(box.cx2 / s), Math.floor(box.cy1 / s), Math.floor(box.cy2 / s));
+  return Number(row && row.rev) || 0;
+}
+
+function chunkMetaInBox(db, box) {
   const limit = G.MAX_CHUNK_META + 1;
   const rows = db
     .prepare(
-      `SELECT cx, cy, MAX(rev) AS rev FROM pixels
+      `SELECT cx, cy, rev FROM chunks
        WHERE cx BETWEEN ? AND ? AND cy BETWEEN ? AND ?
-       GROUP BY cx, cy ORDER BY cx, cy LIMIT ?`
+       ORDER BY cx, cy LIMIT ?`
     )
-    .all(cx1, cx2, cy1, cy2, limit);
-  const truncated = rows.length > G.MAX_CHUNK_META;
-  const list = truncated ? rows.slice(0, G.MAX_CHUNK_META) : rows;
+    .all(box.cx1, box.cx2, box.cy1, box.cy2, limit);
+  const truncated = box.truncated || rows.length > G.MAX_CHUNK_META;
+  const list = rows.length > G.MAX_CHUNK_META ? rows.slice(0, G.MAX_CHUNK_META) : rows;
   return {
-    chunks: list.map((r) => [r.cx, r.cy, r.rev]),
+    chunks: list.map((r) => [Number(r.cx), Number(r.cy), Number(r.rev)]),
     truncated,
   };
+}
+
+function getChunkMeta(db, x1, y1, x2, y2) {
+  return chunkMetaInBox(db, clampChunkBox(x1, y1, x2, y2));
 }
 
 function getChunkData(db, keys) {
@@ -1109,9 +1184,26 @@ function getChunkData(db, keys) {
 
 /**
  * 一次请求返回「视野内区块 meta + 客户端缺少或过期的区块数据」。
+ * 与云端同步：同一视野且全局 rev / 视野扇区签名没变时直接返回 { unchanged: true, rev, sig }。
  */
-function syncView(db, { x1, y1, x2, y2, cx, cy, have }) {
-  const metaRes = getChunkMeta(db, x1, y1, x2, y2);
+function syncView(db, { x1, y1, x2, y2, cx, cy, have, rev, sig, view, bootstrap }) {
+  const box = clampChunkBox(x1, y1, x2, y2);
+  const viewKey = chunkBoxKey(box);
+  const kvRow = db.prepare("SELECT v FROM kv WHERE k = 'rev'").get();
+  const kvRev = Number(kvRow && kvRow.v) || 0;
+  const clientRev = Number.isFinite(rev) ? rev : null;
+  const clientSig = Number.isFinite(sig) ? sig : null;
+  const sameView = !bootstrap && typeof view === 'string' && view === viewKey;
+
+  if (sameView && clientRev === kvRev && clientSig !== null) {
+    return { unchanged: true, rev: kvRev, sig: clientSig };
+  }
+  const sigNow = sectorSigOf(db, box);
+  if (sameView && clientSig !== null && clientSig === sigNow) {
+    return { unchanged: true, rev: kvRev, sig: sigNow };
+  }
+
+  const metaRes = chunkMetaInBox(db, box);
   const list = metaRes.chunks;
   const known = have && typeof have === 'object' && !Array.isArray(have) ? have : {};
   const centerX = Number.isFinite(cx) ? cx : (x1 + x2) / 2;
@@ -1135,6 +1227,8 @@ function syncView(db, { x1, y1, x2, y2, cx, cy, have }) {
     chunks: data,
     truncated: metaRes.truncated,
     more: stale.length > chosen.length,
+    rev: kvRev,
+    sig: sigNow,
   };
 }
 

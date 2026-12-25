@@ -822,6 +822,7 @@ export async function useItem(db, userId, itemId, x, y) {
         )
         .bind(shields, barrier, barrierExpires, now, newRev, x, y),
       db.prepare('UPDATE inventory SET qty = ?, updated_at = ? WHERE user_id = ? AND item_id = ?').bind(qty - 1, now, userId, item.id),
+      ...chunkIndexStmts(db, chunkTouchAt(x, y, newRev), now),
       db.prepare("UPDATE kv SET v = ? WHERE k = 'rev'").bind(String(newRev)),
     ];
     if (item.kind === 'shield') {
@@ -887,6 +888,114 @@ function validatePixelCoords(x, y) {
 
 function pixelsOfChunk(x, y) {
   return [Math.floor(x / G.CHUNK_SIZE), Math.floor(y / G.CHUNK_SIZE)];
+}
+
+// ---------------------------------------------------------------------------
+// 画布索引（chunks / sectors）：让同步轮询不再扫描 pixels 表
+//   chunks  : 每个非空区块一行 (cx, cy, rev, updated_at)
+//   sectors : 每 16×16 个区块（1024×1024 像素）一行 (sx, sy, rev)
+// 写入像素时在同一个 batch 里顺手更新这两张表；读的时候：
+//   - 全局 rev 没变 → 只读 kv 一行就返回 unchanged
+//   - 全局 rev 变了 → 先读视野内的扇区（1~9 行）判断视野内是否有改动，没有就还是 unchanged
+//   - 确认有改动 → 只读视野内的区块行（而非视野内全部像素行）
+// ---------------------------------------------------------------------------
+
+function chunkTouchMap(entries) {
+  const map = new Map();
+  for (const [cx, cy, rev] of entries) {
+    const k = cx + ',' + cy;
+    const prev = map.get(k);
+    if (!prev || rev > prev.rev) map.set(k, { cx, cy, rev });
+  }
+  return map;
+}
+
+function chunkTouchAt(x, y, rev) {
+  return chunkTouchMap([[Math.floor(x / G.CHUNK_SIZE), Math.floor(y / G.CHUNK_SIZE), rev]]);
+}
+
+/** 生成「更新 chunks + sectors」的语句（跟随像素写入放在同一个 batch 里） */
+function chunkIndexStmts(db, touched, now) {
+  const stmts = [];
+  const sectors = new Map();
+  for (const t of touched.values()) {
+    stmts.push(
+      db
+        .prepare(
+          `INSERT INTO chunks(cx, cy, rev, updated_at) VALUES(?, ?, ?, ?)
+           ON CONFLICT(cx, cy) DO UPDATE SET rev = MAX(chunks.rev, excluded.rev), updated_at = excluded.updated_at`
+        )
+        .bind(t.cx, t.cy, t.rev, now)
+    );
+    const sx = Math.floor(t.cx / G.SECTOR_CHUNKS);
+    const sy = Math.floor(t.cy / G.SECTOR_CHUNKS);
+    const sk = sx + ',' + sy;
+    const prev = sectors.get(sk);
+    if (!prev || t.rev > prev.rev) sectors.set(sk, { sx, sy, rev: t.rev });
+  }
+  for (const s of sectors.values()) {
+    stmts.push(
+      db
+        .prepare(
+          `INSERT INTO sectors(sx, sy, rev) VALUES(?, ?, ?)
+           ON CONFLICT(sx, sy) DO UPDATE SET rev = MAX(sectors.rev, excluded.rev)`
+        )
+        .bind(s.sx, s.sy, s.rev)
+    );
+  }
+  return stmts;
+}
+
+const CANVAS_SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS chunks (
+    cx INTEGER NOT NULL,
+    cy INTEGER NOT NULL,
+    rev INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (cx, cy)
+  )`,
+  `CREATE TABLE IF NOT EXISTS sectors (
+    sx INTEGER NOT NULL,
+    sy INTEGER NOT NULL,
+    rev INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (sx, sy)
+  )`,
+];
+
+let canvasTablesReady = false;
+
+/**
+ * 自动补建 chunks / sectors 并从 pixels 回填（幂等；每个 Worker 实例只检查一次）。
+ * 用 kv['canvas_index']='1' 标记「已建表且已回填完成」：
+ *   - 未标记：建表（IF NOT EXISTS）→ 回填（INSERT OR IGNORE）→ 写标记；中途失败下次会整段重跑（幂等）。
+ *   - 已标记：只读这一行就返回。手工执行迁移 SQL 成功后会顺手写入这个标记。
+ */
+export async function ensureCanvasTables(db) {
+  if (canvasTablesReady) return;
+  const marker = await db.prepare("SELECT v FROM kv WHERE k = 'canvas_index'").first();
+  if (marker && String(marker.v) === '1') {
+    canvasTablesReady = true;
+    return;
+  }
+  for (const ddl of CANVAS_SCHEMA) await db.prepare(ddl).run();
+  await db
+    .prepare(
+      `INSERT OR IGNORE INTO chunks(cx, cy, rev, updated_at)
+       SELECT cx, cy, MAX(rev), MAX(updated_at) FROM pixels GROUP BY cx, cy`
+    )
+    .run();
+  await db
+    .prepare(
+      `INSERT OR IGNORE INTO sectors(sx, sy, rev)
+       SELECT CAST(cx / ? AS INTEGER), CAST(cy / ? AS INTEGER), MAX(rev)
+       FROM chunks GROUP BY CAST(cx / ? AS INTEGER), CAST(cy / ? AS INTEGER)`
+    )
+    .bind(G.SECTOR_CHUNKS, G.SECTOR_CHUNKS, G.SECTOR_CHUNKS, G.SECTOR_CHUNKS)
+    .run();
+  await db
+    .prepare("INSERT INTO kv(k, v) VALUES('canvas_index', '1') ON CONFLICT(k) DO UPDATE SET v = '1'")
+    .run();
+  canvasTablesReady = true;
 }
 
 function activeBarrier(row, now) {
@@ -1094,6 +1203,7 @@ export async function paintPixel(db, userId, x, y, color) {
         statsStmt(db, stats, now),
         dailyStmt(db, daily),
         pixelStmt,
+        ...chunkIndexStmts(db, chunkTouchAt(x, y, newRev), now),
         db.prepare("UPDATE kv SET v = ? WHERE k = 'rev'").bind(String(newRev)),
       ]);
     } catch (err) {
@@ -1161,6 +1271,7 @@ export async function protectPixel(db, userId, x, y) {
         db
           .prepare('UPDATE pixels SET shields = ?, updated_at = ?, rev = ? WHERE x = ? AND y = ?')
           .bind(shields, now, newRev, x, y),
+        ...chunkIndexStmts(db, chunkTouchAt(x, y, newRev), now),
         db.prepare("UPDATE kv SET v = ? WHERE k = 'rev'").bind(String(newRev)),
       ]);
     } catch (err) {
@@ -1302,6 +1413,7 @@ export async function paintLine(db, userId, x1, y1, x2, y2, color) {
     let blockedCount = 0;
     let tookOverCount = 0;
     const chunkRevs = {};
+    const indexEntries = [];
     const stmts = [
       userRevGuardStatement(db, { userId, expPoints, expLast, expRev: baseRev }),
       db.prepare('UPDATE users SET points = ?, last_regen = ? WHERE id = ?').bind(user.points, user.last_regen, userId),
@@ -1339,11 +1451,13 @@ export async function paintLine(db, userId, x1, y1, x2, y2, color) {
       }
       const k = cx + ',' + cy;
       chunkRevs[k] = Math.max(chunkRevs[k] || 0, rev);
+      indexEntries.push([cx, cy, rev]);
       if (tr.type === 'blocked') blockedCount += 1;
       if (tr.tookOver) tookOverCount += 1;
       applyPaintStats(stats, daily, tr, color);
     }
     stmts.push(
+      ...chunkIndexStmts(db, chunkTouchMap(indexEntries), now),
       statsStmt(db, stats, now),
       dailyStmt(db, daily),
       db.prepare("UPDATE kv SET v = ? WHERE k = 'rev'").bind(String(rev))
@@ -1389,30 +1503,70 @@ export async function paintLine(db, userId, x1, y1, x2, y2, color) {
 }
 
 // ---------------------------------------------------------------------------
-// 区块查询
+// 区块查询（前端只拉取视野内非空区块，天然支持稀疏的亿级画布）
 // ---------------------------------------------------------------------------
 
-export async function getChunkMeta(db, x1, y1, x2, y2) {
-  const cx1 = Math.floor(x1 / G.CHUNK_SIZE);
-  const cy1 = Math.floor(y1 / G.CHUNK_SIZE);
-  const cx2 = Math.floor(x2 / G.CHUNK_SIZE);
-  const cy2 = Math.floor(y2 / G.CHUNK_SIZE);
+/** 把视野收敛到最多 MAX_META_SPAN_CHUNKS × MAX_META_SPAN_CHUNKS 个区块（超出时取视野中心区域） */
+export function clampChunkBox(x1, y1, x2, y2) {
+  const last = G.CHUNKS_PER_AXIS - 1;
+  const span = G.MAX_META_SPAN_CHUNKS;
+  const fit = (a, b) => {
+    let c1 = Math.min(Math.max(Math.floor(a / G.CHUNK_SIZE), 0), last);
+    let c2 = Math.min(Math.max(Math.floor(b / G.CHUNK_SIZE), 0), last);
+    if (c2 < c1) {
+      const t = c1;
+      c1 = c2;
+      c2 = t;
+    }
+    let cut = false;
+    if (c2 - c1 + 1 > span) {
+      cut = true;
+      const mid = Math.floor((c1 + c2) / 2);
+      c1 = Math.min(Math.max(mid - Math.floor(span / 2), 0), last - span + 1);
+      c2 = c1 + span - 1;
+    }
+    return [c1, c2, cut];
+  };
+  const [cx1, cx2, cutX] = fit(x1, x2);
+  const [cy1, cy2, cutY] = fit(y1, y2);
+  return { cx1, cy1, cx2, cy2, truncated: cutX || cutY };
+}
+
+export function chunkBoxKey(box) {
+  return box.cx1 + ',' + box.cy1 + ',' + box.cx2 + ',' + box.cy2;
+}
+
+/** 视野内扇区的最大 rev：任何位于视野内的像素改动都会让这个值变大 */
+async function sectorSigOf(db, box) {
+  const s = G.SECTOR_CHUNKS;
+  const row = await db
+    .prepare('SELECT MAX(rev) AS rev FROM sectors WHERE sx BETWEEN ? AND ? AND sy BETWEEN ? AND ?')
+    .bind(Math.floor(box.cx1 / s), Math.floor(box.cx2 / s), Math.floor(box.cy1 / s), Math.floor(box.cy2 / s))
+    .first();
+  return Number(row && row.rev) || 0;
+}
+
+async function chunkMetaInBox(db, box) {
   const limit = G.MAX_CHUNK_META + 1;
   const { results } = await db
     .prepare(
-      `SELECT cx, cy, MAX(rev) AS rev FROM pixels
+      `SELECT cx, cy, rev FROM chunks
        WHERE cx BETWEEN ? AND ? AND cy BETWEEN ? AND ?
-       GROUP BY cx, cy ORDER BY cx, cy LIMIT ?`
+       ORDER BY cx, cy LIMIT ?`
     )
-    .bind(cx1, cx2, cy1, cy2, limit)
+    .bind(box.cx1, box.cx2, box.cy1, box.cy2, limit)
     .all();
   const rows = results || [];
-  const truncated = rows.length > G.MAX_CHUNK_META;
-  const list = truncated ? rows.slice(0, G.MAX_CHUNK_META) : rows;
+  const truncated = box.truncated || rows.length > G.MAX_CHUNK_META;
+  const list = rows.length > G.MAX_CHUNK_META ? rows.slice(0, G.MAX_CHUNK_META) : rows;
   return {
     chunks: list.map((r) => [Number(r.cx), Number(r.cy), Number(r.rev)]),
     truncated,
   };
+}
+
+export async function getChunkMeta(db, x1, y1, x2, y2) {
+  return chunkMetaInBox(db, clampChunkBox(x1, y1, x2, y2));
 }
 
 export async function getChunkData(db, keys) {
@@ -1484,8 +1638,32 @@ export async function getChunkData(db, keys) {
   return { chunks: out };
 }
 
-export async function syncView(db, { x1, y1, x2, y2, cx, cy, have }) {
-  const metaRes = await getChunkMeta(db, x1, y1, x2, y2);
+/**
+ * 一次请求返回「视野内区块 meta + 客户端缺少或过期的区块数据」。
+ *
+ * 省读取额度的快路径（D1 免费额度每天只有 500 万行读取）：
+ *   1) 视野没变 + 客户端手里的全局 rev 已是最新 → 只读 kv 一行，直接返回 unchanged；
+ *   2) 视野没变 + 视野内扇区签名没变（别处的改动与己无关）→ 读 kv + 扇区几行，返回 unchanged；
+ *   3) 只有确认视野内真的有改动，才去读视野内的区块行（每区块 1 行，而不是每像素 1 行）。
+ */
+export async function syncView(db, { x1, y1, x2, y2, cx, cy, have, rev, sig, view, bootstrap }) {
+  const box = clampChunkBox(x1, y1, x2, y2);
+  const viewKey = chunkBoxKey(box);
+  const kvRow = await db.prepare("SELECT v FROM kv WHERE k = 'rev'").first();
+  const kvRev = Number(kvRow && kvRow.v) || 0;
+  const clientRev = Number.isFinite(rev) ? rev : null;
+  const clientSig = Number.isFinite(sig) ? sig : null;
+  const sameView = !bootstrap && typeof view === 'string' && view === viewKey;
+
+  if (sameView && clientRev === kvRev && clientSig !== null) {
+    return { unchanged: true, rev: kvRev, sig: clientSig };
+  }
+  const sigNow = await sectorSigOf(db, box);
+  if (sameView && clientSig !== null && clientSig === sigNow) {
+    return { unchanged: true, rev: kvRev, sig: sigNow };
+  }
+
+  const metaRes = await chunkMetaInBox(db, box);
   const list = metaRes.chunks;
   const known = have && typeof have === 'object' && !Array.isArray(have) ? have : {};
   const centerX = Number.isFinite(cx) ? cx : (x1 + x2) / 2;
@@ -1509,6 +1687,8 @@ export async function syncView(db, { x1, y1, x2, y2, cx, cy, have }) {
     chunks: data,
     truncated: metaRes.truncated,
     more: stale.length > chosen.length,
+    rev: kvRev,
+    sig: sigNow,
   };
 }
 

@@ -116,4 +116,22 @@ CREATE TABLE IF NOT EXISTS _guard (
   ok INTEGER NOT NULL CHECK (ok = 1)
 );
 
+-- 画布索引（2026-12-25 新增）：让 /api/sync 轮询不再扫描 pixels 表
+--   chunks  : 每个非空区块一行；sectors : 每 16×16 个区块（1024×1024 像素）一行
+--   写入像素时在同一个 batch 里顺手更新；同步时先读 kv / sectors 判断视野内是否有改动
+CREATE TABLE IF NOT EXISTS chunks (
+  cx INTEGER NOT NULL,
+  cy INTEGER NOT NULL,
+  rev INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (cx, cy)
+);
+
+CREATE TABLE IF NOT EXISTS sectors (
+  sx INTEGER NOT NULL,
+  sy INTEGER NOT NULL,
+  rev INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (sx, sy)
+);
+
 INSERT OR IGNORE INTO kv(k, v) VALUES('rev', '0');
