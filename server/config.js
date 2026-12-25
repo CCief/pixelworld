@@ -207,6 +207,11 @@ module.exports = {
   UID_MAX: 2_147_483_647,
   UID_OWNER_USERNAME: 'CCief', // 站长账号固定在 UID 0000000001
 
+  // 积分永久锁定：这些账号（站长 CCief，UID 0000000001）积分固定为 LOCKED_POINTS
+  // 任何消费都不扣分、任何奖励/自动恢复都不加分，也不会出现「积分不足」；界面不做任何提示
+  LOCKED_POINTS_USERNAMES: ['CCief'],
+  LOCKED_POINTS: 1,
+
   // 经济系统
   START_POINTS: 20, // 新账号初始积分
   REGEN_INTERVAL_MS: 15_000, // 每 15 秒 +1 积分（离线也累积，上限为止）

@@ -171,6 +171,7 @@
     activeItem: null,
     lineStart: null,
     buyingItem: null,
+    pointsLocked: false, // 积分锁定的账号：积分固定不变，所有操作都不扣分也不加分（界面不做任何说明）
 
     // 画笔工具：粗细 / 展开菜单 / 保护选区
     thickness: 1,
@@ -1119,6 +1120,7 @@
 
   function applyUser(user) {
     state.me = user;
+    state.pointsLocked = user.pointsLocked === true;
     state.points = typeof user.points === 'number' ? user.points : 0;
     state.pointCap = typeof user.pointCap === 'number' ? user.pointCap : 50000;
     state.regenIntervalMs = typeof user.regenIntervalMs === 'number' ? user.regenIntervalMs : 15000;
@@ -1145,6 +1147,10 @@
     if (pv) pv.textContent = formatNum(state.points);
     const rt = $('regenText');
     if (!rt || !state.me) return;
+    if (state.pointsLocked) {
+      rt.textContent = '';
+      return;
+    }
     if (state.points >= state.pointCap) {
       rt.textContent = '已满';
       return;
@@ -1163,6 +1169,10 @@
 
   function tickPoints() {
     if (!state.me) return;
+    if (state.pointsLocked) {
+      updatePointsUI();
+      return;
+    }
     updatePointsUI();
     // 本地推进自动恢复倒计时（真正扣分/加分仍以后端响应为准，避免每 15 秒多打一次隧道请求）
     let guard = 0;
@@ -1733,7 +1743,7 @@
       buyBtn = h(
         'button',
         {
-          class: 'btn btn-small shop-buy ' + (state.points >= it.price ? 'btn-primary' : 'btn-ghost'),
+          class: 'btn btn-small shop-buy ' + (canAfford(it.price) ? 'btn-primary' : 'btn-ghost'),
           type: 'button',
           'data-buy-item': it.id,
           disabled: isBuying || state.buyingItem !== null,
@@ -1826,7 +1836,7 @@
       hintEl.classList.remove('warn');
       hintEl.textContent = `n = ${formatInt(n)} → 单价 ${formatNum(price / n)} 积分/次 · 共 ${P.hours} 小时`;
       buyBtn.textContent = buying ? '购买中…' : `购买 · ${formatNum(price)} 积分`;
-      buyBtn.disabled = buying || state.buyingItem !== null || state.points < price;
+      buyBtn.disabled = buying || state.buyingItem !== null || !canAfford(price);
     }
     input.addEventListener('input', () => {
       state.protectN = input.value;
@@ -1997,7 +2007,7 @@
     }
     const it = shopItemById(itemId);
     if (!it || state.buyingItem) return;
-    if (state.points < it.price) {
+    if (!canAfford(it.price)) {
       toast(`积分不足，购买「${it.name}」需要 ${formatNum(it.price)} 积分`, 'warn', 2600);
       return;
     }
@@ -2009,7 +2019,13 @@
       applyPointsFromResponse(res, 0);
       updateToolLocks();
       syncUseChip();
-      toast(`已购买「${it.name}」×1（-${formatNum(it.price)} 积分）`, 'success', 2200);
+      toast(
+        state.pointsLocked
+          ? `已购买「${it.name}」×1`
+          : `已购买「${it.name}」×1（-${formatNum(it.price)} 积分）`,
+        'success',
+        2200
+      );
       if (itemId === 'line_brush') toast('线画笔已解锁：在「画笔」菜单选择「线画笔」，可调粗细', 'info', 3000);
       if (itemId === 'rect_brush') toast('面画笔已解锁：在「画笔」菜单选择「面画笔」画长方形', 'info', 3000);
     } catch (err) {
@@ -2035,7 +2051,7 @@
       return;
     }
     const price = protectPrice(n);
-    if (state.points < price) {
+    if (!canAfford(price)) {
       toast(`积分不足：n=${formatInt(n)} 需要 ${formatNum(price)} 积分，当前只有 ${formatNum(state.points)} 积分`, 'warn', 3000);
       return;
     }
@@ -2046,7 +2062,9 @@
       if (Array.isArray(res.protections)) state.protections = res.protections.slice();
       applyPointsFromResponse(res, 0);
       toast(
-        `已购买「${P.name}」×1（可抵挡 ${formatInt(n)} 次，-${formatNum(res.charged || price)} 积分）。在「我的保护」里点「使用」选择保护方式`,
+        state.pointsLocked
+          ? `已购买「${P.name}」×1（可抵挡 ${formatInt(n)} 次）。在「我的保护」里点「使用」选择保护方式`
+          : `已购买「${P.name}」×1（可抵挡 ${formatInt(n)} 次，-${formatNum(res.charged || price)} 积分）。在「我的保护」里点「使用」选择保护方式`,
         'success',
         3600
       );
@@ -2186,9 +2204,11 @@
       if (res.list) applyTasks(res.list);
       applyPointsFromResponse(res, 0);
       const title = res.task ? res.task.title : '任务';
-      const msg = res.capped
-        ? `已领取「${title}」，积分达到上限，实际到账 ${res.gained} 积分`
-        : `已领取「${title}」+${res.gained} 积分`;
+      const msg = res.gained > 0
+        ? (res.capped
+          ? `已领取「${title}」，积分达到上限，实际到账 ${res.gained} 积分`
+          : `已领取「${title}」+${res.gained} 积分`)
+        : `已领取「${title}」`;
       toast(msg, 'success', 2600);
     } catch (err) {
       if (err && err.status === 401) {
@@ -2799,9 +2819,26 @@
   // 落笔 / 加护盾
   // =========================================================================
 
+  /** 当前账号积分是否足够支付 cost（积分锁定账号永远视为足够，界面不做任何提示） */
+  function canAfford(cost) {
+    return state.pointsLocked || state.points >= cost;
+  }
+
   function applyPointsFromResponse(res, reservedCost = 0) {
     pendingCost = Math.max(0, round2(pendingCost - reservedCost));
     if (!res || typeof res.points !== 'number') return;
+    if (state.pointsLocked) {
+      // 积分锁定：始终固定为服务端返回的固定值，预扣/回滚都不改变它
+      state.points = res.points;
+      state.nextPointInMs = null;
+      if (state.me) {
+        state.me.points = state.points;
+        state.me.nextPointInMs = null;
+      }
+      updatePointsUI();
+      renderShopIfOpen();
+      return;
+    }
     if (typeof res.pointCap === 'number') state.pointCap = res.pointCap;
     if (typeof res.regenIntervalMs === 'number') state.regenIntervalMs = res.regenIntervalMs;
     // 后端结果减去仍在队列里的预扣分，避免连续点击时积分显示回弹
@@ -2902,6 +2939,7 @@
   }
 
   function reserveOptimisticCost(cost) {
+    if (state.pointsLocked) return;
     const wasCapped = state.points >= state.pointCap;
     pendingCost = round2(pendingCost + cost);
     state.points = Math.max(0, round2(state.points - cost));
@@ -2915,7 +2953,7 @@
   function rollbackOptimistic(x, y, prev, cost) {
     writePixelLocal(x, y, prev);
     pendingCost = Math.max(0, round2(pendingCost - cost));
-    state.points = Math.min(state.pointCap, round2(state.points + cost));
+    if (!state.pointsLocked) state.points = Math.min(state.pointCap, round2(state.points + cost));
     updatePointsUI();
     updateInspector();
     requestDraw();
@@ -3064,7 +3102,7 @@
       return;
     }
     const totalCost = round2(cost * paintCost);
-    if (state.points < totalCost) {
+    if (!canAfford(totalCost)) {
       toast(
         `积分不足：这次${tool === 'line' ? '直线' : '矩形'}需要 ${formatNum(totalCost)} 积分，当前只有 ${formatNum(state.points)} 积分`,
         'warn',
@@ -3102,7 +3140,7 @@
           const extras = [];
           if (res.skipped) extras.push(`跳过 ${res.skipped} 格同色`);
           if (res.blocked) extras.push(`${res.blocked} 格被护盾/屏障/保护挡下`);
-          toast(`${label}：${res.changed} 格${extras.length ? '（' + extras.join('，') + '）' : ''}（-${formatNum(res.charged)} 积分）`, 'success', 2400);
+          toast(`${label}：${res.changed} 格${extras.length ? '（' + extras.join('，') + '）' : ''}${state.pointsLocked ? '' : `（-${formatNum(res.charged)} 积分）`}`, 'success', 2400);
         } else {
           toast('这些像素都已经是该颜色了（未扣积分）', 'info', 2000);
         }
@@ -3202,8 +3240,8 @@
         const kind = cover.scope === 'all' ? '全体保护' : '区域保护';
         const ok = await confirmAction({
           title: `这个像素有${kind}`,
-          message: `它属于 ${local.ownerName}，正在被${kind}覆盖（剩余 ${formatInt(cover.nLeft)} 次）。\n\n继续会消耗你 ${cost} 积分并消耗 1 次保护，像素颜色不会改变。`,
-          okText: `消耗 ${cost} 积分冲击`,
+          message: `它属于 ${local.ownerName}，正在被${kind}覆盖（剩余 ${formatInt(cover.nLeft)} 次）。\n\n继续会${state.pointsLocked ? '' : `消耗你 ${cost} 积分并`}消耗 1 次保护，像素颜色不会改变。`,
+          okText: state.pointsLocked ? '继续冲击' : `消耗 ${cost} 积分冲击`,
           cancelText: '算了',
         });
         if (!ok) return;
@@ -3211,21 +3249,21 @@
         let message;
         if (barrierActive(local)) {
           const mins = Math.max(1, Math.ceil((local.barrierExpires - Date.now()) / 60000));
-          message = `它属于 ${local.ownerName}，屏障正在生效（剩余 ${local.barrier} 次防护，约 ${mins} 分钟后失效）。\n\n继续会消耗你 ${cost} 积分并消耗 1 次屏障防护，像素颜色不会改变。`;
+          message = `它属于 ${local.ownerName}，屏障正在生效（剩余 ${local.barrier} 次防护，约 ${mins} 分钟后失效）。\n\n继续会${state.pointsLocked ? '' : `消耗你 ${cost} 积分并`}消耗 1 次屏障防护，像素颜色不会改变。`;
         } else {
-          message = `它属于 ${local.ownerName}，目前有 ${local.shields} 层护盾。\n\n继续会消耗你 ${cost} 积分并击破 1 层护盾，但像素颜色不会改变；护盾耗尽后才能覆盖。`;
+          message = `它属于 ${local.ownerName}，目前有 ${local.shields} 层护盾。\n\n继续会${state.pointsLocked ? '' : `消耗你 ${cost} 积分并`}击破 1 层护盾，但像素颜色不会改变；护盾耗尽后才能覆盖。`;
         }
         const ok = await confirmAction({
           title: barrierActive(local) ? '这个像素有屏障' : '这个像素有护盾',
           message,
-          okText: `消耗 ${cost} 积分冲击`,
+          okText: state.pointsLocked ? '继续冲击' : `消耗 ${cost} 积分冲击`,
           cancelText: '算了',
         });
         if (!ok) return;
       }
     }
     if (!state.me) return;
-    if (state.points < cost) {
+    if (!canAfford(cost)) {
       toast('积分不足，稍等片刻会自动恢复', 'warn', 2800);
       return;
     }
@@ -3262,19 +3300,20 @@
       try {
         const res = await api('/api/paint', { method: 'POST', body: { x, y, color } });
         applyMutation(res, cost);
+        const chargedNote = state.pointsLocked ? '' : `（-${formatNum(res.charged)} 积分）`;
         if (res.type === 'placed') {
-          toast(`已绘制（-${formatNum(res.charged)} 积分）`, 'success', 1400);
+          toast(`已绘制${chargedNote}`, 'success', 1400);
         } else if (res.type === 'painted') {
-          toast((res.tookOver ? '已覆盖并占领该像素' : '已改色') + `（-${formatNum(res.charged)} 积分）`, 'success', 1400);
+          toast((res.tookOver ? '已覆盖并占领该像素' : '已改色') + chargedNote, 'success', 1400);
         } else if (res.type === 'blocked') {
           let msg;
           if (res.blockedBy === 'protection') {
             const left = res.protection ? res.protection.nLeft : null;
-            msg = `保护挡下了这次修改${left !== null ? `，剩余 ${formatInt(left)} 次` : ''}（-${formatNum(res.charged)} 积分）`;
+            msg = `保护挡下了这次修改${left !== null ? `，剩余 ${formatInt(left)} 次` : ''}${chargedNote}`;
           } else if (res.blockedBy === 'barrier') {
-            msg = `屏障挡下了这次修改，剩余 ${res.pixel.barrier} 次防护（-${formatNum(res.charged)} 积分）`;
+            msg = `屏障挡下了这次修改，剩余 ${res.pixel.barrier} 次防护${chargedNote}`;
           } else {
-            msg = `护盾挡下了这次修改，剩余 ${res.pixel.shields} 层（-${formatNum(res.charged)} 积分）`;
+            msg = `护盾挡下了这次修改，剩余 ${res.pixel.shields} 层${chargedNote}`;
           }
           toast(msg, 'warn', 2400);
           scheduleRefresh(40);
@@ -3311,7 +3350,7 @@
       return;
     }
     const cost = state.meta ? state.meta.shieldCost : 1;
-    if (state.points < cost) {
+    if (!canAfford(cost)) {
       toast('积分不足，稍等片刻会自动恢复', 'warn', 2800);
       return;
     }
@@ -3327,7 +3366,7 @@
       try {
         const res = await api('/api/protect', { method: 'POST', body: { x, y } });
         applyMutation(res, cost);
-        toast(`护盾 +1，当前 ${res.pixel.shields} 层（-${formatNum(res.charged)} 积分）`, 'success', 1600);
+        toast(`护盾 +1，当前 ${res.pixel.shields} 层${state.pointsLocked ? '' : `（-${formatNum(res.charged)} 积分）`}`, 'success', 1600);
         scheduleRefresh(50);
       } catch (err) {
         rollbackOptimistic(x, y, prev, cost);

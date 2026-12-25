@@ -72,7 +72,7 @@ function findSessionUser(db, token) {
   const key = hashToken(token);
   const row = db
     .prepare(
-      `SELECT u.id, u.username, u.points, u.last_regen, u.created_at, u.expires_at
+      `SELECT u.id, u.uid, u.username, u.points, u.last_regen, u.created_at, u.expires_at
        FROM sessions s JOIN users u ON u.id = s.user_id
        WHERE s.token_hash = ? AND u.password_hash IS NOT NULL`
     )

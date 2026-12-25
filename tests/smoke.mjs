@@ -1146,6 +1146,47 @@ try {
     }
   }
 
+  // =========================================================================
+  // 积分锁定账号（站长 CCief）：积分恒为 1，任何操作都不扣不增、不报积分不足
+  // =========================================================================
+  if (!externalBase) {
+    const regLocked = await register('CCief');
+    const lockedToken = regLocked.data.token;
+    const lockedId = regLocked.data.user.id;
+    ok(
+      'locked account: points fixed at 1 right after register',
+      regLocked.status === 201 && regLocked.data.user.points === 1 && regLocked.data.user.pointsLocked === true,
+      regLocked.data.user
+    );
+    const lockedMe = await call('GET', '/api/me', { token: lockedToken });
+    ok('locked account: /api/me stays 1 with no regen countdown', lockedMe.status === 200 && lockedMe.data.user.points === 1 && lockedMe.data.user.nextPointInMs === null && lockedMe.data.user.pointsLocked === true, lockedMe.data.user);
+
+    // 即使库里被手动改成别的值，下一次请求也会回到 1
+    withDb((db) => db.prepare('UPDATE users SET points = 12345, last_regen = ? WHERE id = ?').run(Date.now() - 999999, lockedId));
+    const lockedReset = await call('GET', '/api/me', { token: lockedToken });
+    ok('locked account: external point change is reset to 1', lockedReset.data.user.points === 1, lockedReset.data.user);
+
+    const LX = 75_000_000;
+    const LY = 75_000_000;
+    const lockedPaint = await call('POST', '/api/paint', { token: lockedToken, body: { x: LX, y: LY, color: 4 } });
+    ok('locked account paints with 1 point and stays at 1', lockedPaint.status === 200 && lockedPaint.data.type === 'placed' && lockedPaint.data.points === 1, lockedPaint.data);
+    const lockedShield = await call('POST', '/api/protect', { token: lockedToken, body: { x: LX, y: LY } });
+    ok('locked account adds shield without losing its last point', lockedShield.status === 200 && lockedShield.data.points === 1 && lockedShield.data.pixel.shields === 1, lockedShield.data);
+    const lockedBuy = await call('POST', '/api/shop/buy', { token: lockedToken, body: { itemId: 'barrier' } });
+    ok('locked account buys 4750-point barrier while showing 1 point', lockedBuy.status === 200 && lockedBuy.data.points === 1 && lockedBuy.data.inventory.barrier === 1, lockedBuy.data);
+    const lockedBrush = await call('POST', '/api/shop/buy', { token: lockedToken, body: { itemId: 'line_brush' } });
+    ok('locked account buys line brush with 1 point shown', lockedBrush.status === 200 && lockedBrush.data.points === 1 && lockedBrush.data.inventory.line_brush === 1, lockedBrush.data);
+    const lockedLine = await call('POST', '/api/line', { token: lockedToken, body: { x1: LX + 1, y1: LY, x2: LX + 3, y2: LY, color: 5 } });
+    ok('locked account draws a line and stays at 1', lockedLine.status === 200 && lockedLine.data.points === 1, lockedLine.data);
+    const lockedErase = await call('POST', '/api/erase', { token: lockedToken, body: { shape: 'rect', x1: LX + 1, y1: LY, x2: LX + 3, y2: LY } });
+    ok('locked account erases: no reward added, still 1 point', lockedErase.status === 200 && lockedErase.data.gained === 0 && lockedErase.data.points === 1, lockedErase.data);
+    const lockedDb = withDb((db) => db.prepare('SELECT points FROM users WHERE id = ?').get(lockedId));
+    ok('locked account: database keeps points = 1', Number(lockedDb.points) === 1, lockedDb);
+    // 超贵保护也能买（不出现 402 NO_POINTS）
+    const lockedProt = await call('POST', '/api/shop/buy', { token: lockedToken, body: { itemId: 'protect_pool', n: 100000000 } });
+    ok('locked account buys 1e8 protection with 1 point shown', lockedProt.status === 200 && lockedProt.data.points === 1, lockedProt.data);
+  }
+
   // 区块 key 上限（兼容保留）
   {
     const keys = Array.from({ length: 64 }, (_, i) => `${i},${i}`).join(';');

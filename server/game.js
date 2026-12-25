@@ -27,11 +27,27 @@ function loadUserById(db, id) {
   return db.prepare('SELECT * FROM users WHERE id = ?').get(id);
 }
 
+/** 积分永久锁定的账号（站长 CCief / UID 0000000001）：积分恒为 LOCKED_POINTS，不扣分也不加分，且永不算「积分不足」 */
+function isPointsLocked(user) {
+  if (!user) return false;
+  const name = String(user.username || '').toLowerCase();
+  for (const n of G.LOCKED_POINTS_USERNAMES || []) {
+    if (String(n).toLowerCase() === name) return true;
+  }
+  return false;
+}
+
 /**
  * 按离线/在线时间结算自动恢复的积分（原地修改 user 对象）。
  * 规则：每 REGEN_INTERVAL_MS +1，最多到 POINT_CAP；到上限后多余时间不结转。
  */
 function accruePoints(user, now) {
+  if (isPointsLocked(user)) {
+    const changed = round2(user.points) !== G.LOCKED_POINTS;
+    user.points = G.LOCKED_POINTS;
+    user.last_regen = now;
+    return changed;
+  }
   if (user.points >= G.POINT_CAP) return false;
   const interval = G.REGEN_INTERVAL_MS;
   const elapsed = now - user.last_regen;
@@ -44,6 +60,12 @@ function accruePoints(user, now) {
 }
 
 function chargePoints(user, cost, now) {
+  if (isPointsLocked(user)) {
+    // 积分锁定：照常执行操作，但不扣分、不报积分不足
+    user.points = G.LOCKED_POINTS;
+    user.last_regen = now;
+    return;
+  }
   if (round2(user.points) < cost) {
     throw new HttpError(402, 'NO_POINTS', '积分不足，稍等片刻会自动恢复');
   }
@@ -54,6 +76,12 @@ function chargePoints(user, cost, now) {
 
 /** 加积分（受上限截断），返回实际到账数额 */
 function addPoints(user, amount, now) {
+  if (isPointsLocked(user)) {
+    // 积分锁定：奖励不再叠加，保持固定值
+    user.points = G.LOCKED_POINTS;
+    user.last_regen = now;
+    return 0;
+  }
   const before = round2(user.points);
   const after = Math.min(G.POINT_CAP, round2(before + amount));
   user.points = after;
@@ -66,6 +94,15 @@ function savePoints(db, user) {
 }
 
 function pointsState(user, now) {
+  if (isPointsLocked(user)) {
+    return {
+      points: G.LOCKED_POINTS,
+      pointCap: G.POINT_CAP,
+      regenIntervalMs: G.REGEN_INTERVAL_MS,
+      nextPointInMs: null,
+      pointsLocked: true,
+    };
+  }
   const nextPointInMs =
     user.points >= G.POINT_CAP ? null : Math.max(0, user.last_regen + G.REGEN_INTERVAL_MS - now);
   return {
@@ -736,7 +773,7 @@ function buyProtection(db, userId, rawN) {
     const user = loadUserById(db, userId);
     if (!user) throw new HttpError(401, 'UNAUTHORIZED', '请先登录');
     accruePoints(user, now);
-    if (round2(user.points) < price) {
+    if (!isPointsLocked(user) && round2(user.points) < price) {
       throw new HttpError(
         402,
         'NO_POINTS',
@@ -1371,7 +1408,7 @@ function paintShape(db, userId, shape, x1, y1, x2, y2, color, rawThickness) {
     if (!ops.length) return emptyResult;
 
     const cost = round2(ops.length * G.PAINT_COST);
-    if (round2(user.points) < cost) {
+    if (!isPointsLocked(user) && round2(user.points) < cost) {
       throw new HttpError(
         402,
         'NO_POINTS',
