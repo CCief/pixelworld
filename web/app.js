@@ -129,6 +129,7 @@
     eraseReward: 0.05,
     protect: { id: 'protect_pool', name: '区域保护', hours: 5, minN: 1, maxN: 100000000, divisor: 676767, baseRate: 1, rateSlope: 0.5, minRate: 0.5 },
     eternalUsers: [],
+    newbieGift: null,
   };
 
   // 由 /api/meta 填充
@@ -1387,10 +1388,16 @@
       $('authPassword').value = '';
       $('authConfirm').value = '';
       const startPoints = state.meta ? state.meta.startPoints : 20;
+      const giftCards = isRegister
+        ? (res.user.protections || []).filter((p) => p.kind === 'newbie' && !p.used)
+        : [];
+      const giftNote = giftCards.length
+        ? `，并获赠 ${giftCards.length} 张 ${giftCards[0].hours} 小时${giftCards[0].name}（每张可抵挡 ${formatInt(giftCards[0].nTotal)} 次）`
+        : '';
       acceptAuth(
         res,
         isRegister
-          ? `账号「${res.user.username}」注册成功${res.user.uidText ? `，你的编号是 ${res.user.uidText}` : ''}，赠送 ${startPoints} 积分！`
+          ? `账号「${res.user.username}」注册成功${res.user.uidText ? `，你的编号是 ${res.user.uidText}` : ''}，赠送 ${startPoints} 积分${giftNote}！`
           : `欢迎回来，${res.user.username}！`
       );
     } catch (err) {
@@ -1888,6 +1895,8 @@
     const now = Date.now();
     const rows = [];
     for (const p of state.protections || []) {
+      const pName = p.name || P.name;
+      const pHours = typeof p.hours === 'number' ? p.hours : P.hours;
       if (!p.used) {
         rows.push(
           h(
@@ -1896,15 +1905,15 @@
             h(
               'div',
               { class: 'prot-main' },
-              h('b', null, `${P.name}（未使用）`),
-              h('span', null, `可抵挡 ${formatInt(p.nLeft)} 次 · 生效后持续 ${P.hours} 小时`)
+              h('b', null, `${pName}（未使用）`),
+              h('span', null, `可抵挡 ${formatInt(p.nLeft)} 次 · 生效后持续 ${pHours} 小时`)
             ),
             h('button', { class: 'btn btn-small shop-use', type: 'button', onclick: () => openProtectUseModal(p.id) }, '使用')
           )
         );
       } else if (p.expiresAt > now && p.nLeft > 0) {
         const mins = Math.max(1, Math.ceil((p.expiresAt - now) / 60000));
-        const label = p.mode === 'all' ? `${P.name} · 全体保护（生效中）` : `${P.name} · 区域保护（生效中）`;
+        const label = p.mode === 'all' ? `${pName} · 全体保护（生效中）` : `${pName} · 区域保护（生效中）`;
         rows.push(
           h(
             'div',
@@ -2125,7 +2134,7 @@
     state.protectUseId = voucherId;
     const desc = $('protectUseDesc');
     if (desc) {
-      desc.textContent = `这张「${P.name}」可抵挡 ${formatInt(v.nLeft)} 次攻击，生效后持续 ${P.hours} 小时。请选择保护方式：`;
+      desc.textContent = `这张「${v.name || P.name}」可抵挡 ${formatInt(v.nLeft)} 次攻击，生效后持续 ${typeof v.hours === 'number' ? v.hours : P.hours} 小时。请选择保护方式：`;
     }
     openModal($('protectUseModal'));
   }
@@ -2147,11 +2156,13 @@
       }
       applyPointsFromResponse(res, 0);
       const pr = res.protection;
+      const prName = (pr && pr.name) || P.name;
+      const prHours = pr && typeof pr.hours === 'number' ? pr.hours : P.hours;
       if (mode === 'all') {
-        toast(`已开启全体保护：你的所有像素 ${P.hours} 小时内受保护，可抵挡 ${formatInt(pr.nLeft)} 次攻击`, 'success', 3600);
+        toast(`已开启${prName}：你的所有像素 ${prHours} 小时内受保护，可抵挡 ${formatInt(pr.nLeft)} 次攻击`, 'success', 3600);
       } else {
         toast(
-          `已开启区域保护：(${formatInt(pr.x1)}, ${formatInt(pr.y1)}) ~ (${formatInt(pr.x2)}, ${formatInt(pr.y2)})，可抵挡 ${formatInt(pr.nLeft)} 次攻击`,
+          `已开启${prName}区域保护：(${formatInt(pr.x1)}, ${formatInt(pr.y1)}) ~ (${formatInt(pr.x2)}, ${formatInt(pr.y2)})，${prHours} 小时内可抵挡 ${formatInt(pr.nLeft)} 次攻击`,
           'success',
           3600
         );
@@ -2189,7 +2200,7 @@
     }
     closeModal($('protectUseModal'));
     closeShop();
-    state.pendingProtect = { id, nLeft: v.nLeft };
+    state.pendingProtect = { id, nLeft: v.nLeft, name: v.name || protectCfg().name, hours: typeof v.hours === 'number' ? v.hours : protectCfg().hours };
     state.activeItem = null;
     setTool('area_protect', { keepPending: true });
     toast('在画布上依次点击两个对角点，框选要保护的区域（Esc / 右键取消）', 'info', 3200);
@@ -2312,8 +2323,14 @@
     const maxBrush = m.maxBrushSize || 16;
     const rw = formatNum(typeof m.eraseReward === 'number' ? m.eraseReward : 0.05);
     const P = m.protect || FALLBACK_META.protect;
+    const ng = m.newbieGift || null;
     const items = [
       `点右上角「登录 / 注册」注册账号（昵称 + 密码，送 <b>${m.startPoints} 积分</b>），之后在任何设备都能用昵称和密码登录；<b>永久有效、不会过期</b>。`,
+      ...(ng && ng.cards
+        ? [
+            `<b>新手活动</b>：新注册账号立即获赠 <b>${ng.cards} 张 ${ng.hours} 小时${ng.name || '新手保护卡'}</b>（每张可抵挡 <b>${formatInt(ng.hits)}</b> 次攻击）。到「商店 → 我的保护」点「使用」，可选保护自己当前的全部像素或框选一块区域，生效后持续 ${ng.hours} 小时。`,
+          ]
+        : []),
       `积分自动恢复：每 <b>${regenSec} 秒 +1</b>，持有上限 <b>${formatInt(m.pointCap)}</b> 积分。离线时间也会累积，直到上限。积分可以带小数（最多两位，例如擦除奖励 ${rw} 积分/格）。`,
       `任务栏：点右上角「任务」打开。每日签到<b>连续奖励递增</b>（第 1 天 +30，之后每天 +10，最高 +100）；每日任务<b>每天随机刷新</b>（在线时长、探索新区域、观察像素、调色盘颜色），全部<b>不消耗积分</b>；成就任务同样只统计这些免费行为。每日任务按北京时间 0 点重置。`,
       `商店：点右上角「商店」用积分购买道具（购买扣积分，<b>使用不扣积分</b>）：<b>护盾</b>（1 积分，防护 1 次）、<b>厚护盾</b>（98 积分，防护 100 次）、<b>屏障</b>（4750 积分，1 小时内防护 5000 次）、<b>线画笔</b>（200 积分，仅能购买一次）、<b>面画笔</b>（400 积分，仅能购买一次）。`,
@@ -2567,7 +2584,10 @@
     if (!chip || !txt) return;
     if (state.tool === 'area_protect' && state.pendingProtect) {
       const P = protectCfg();
-      txt.textContent = `正在框选${P.name}区域（可抵挡 ${formatInt(state.pendingProtect.nLeft)} 次 · ${P.hours} 小时）：点两个对角点`;
+      const pending = state.pendingProtect;
+      const pName = pending.name || P.name;
+      const pHours = typeof pending.hours === 'number' ? pending.hours : P.hours;
+      txt.textContent = `正在框选${pName}区域（可抵挡 ${formatInt(pending.nLeft)} 次 · ${pHours} 小时）：点两个对角点`;
       chip.classList.remove('hidden');
       return;
     }
@@ -2673,9 +2693,10 @@
       const pending = state.pendingProtect;
       if (!pending) return '区域保护选区：从商店「我的保护」里点「使用」进入';
       const P = protectCfg();
+      const pHours = typeof pending.hours === 'number' ? pending.hours : P.hours;
       const a = state.lineStart;
       if (!a) {
-        return `框选保护区域：点击第一个对角点（可抵挡 ${formatInt(pending.nLeft)} 次 · ${P.hours} 小时 · Esc / 右键取消）`;
+        return `框选保护区域：点击第一个对角点（可抵挡 ${formatInt(pending.nLeft)} 次 · ${pHours} 小时 · Esc / 右键取消）`;
       }
       if (!onPixel) return '把鼠标移到对角点预览保护框 · Esc / 右键取消';
       const w = Math.abs(hv.x - a.x) + 1;

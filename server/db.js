@@ -129,11 +129,25 @@ CREATE TABLE IF NOT EXISTS protections (
   n_total INTEGER NOT NULL,
   n_left INTEGER NOT NULL,
   created_at INTEGER NOT NULL,
-  expires_at INTEGER NOT NULL DEFAULT 0
+  expires_at INTEGER NOT NULL DEFAULT 0,
+  hours INTEGER NOT NULL DEFAULT 5,
+  kind TEXT NOT NULL DEFAULT 'pool'
 );
 
 CREATE INDEX IF NOT EXISTS idx_protections_user ON protections(user_id);
 CREATE INDEX IF NOT EXISTS idx_protections_active ON protections(expires_at, n_left);
+
+-- 新手活动发卡记录（防刷）：统计每个 IP / 全服每 24 小时送出多少张新手保护卡
+CREATE TABLE IF NOT EXISTS gift_grants (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ip TEXT NOT NULL DEFAULT '',
+  user_id INTEGER NOT NULL,
+  cards INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_gift_grants_ip ON gift_grants(ip, created_at);
+CREATE INDEX IF NOT EXISTS idx_gift_grants_time ON gift_grants(created_at);
 
 -- 画布索引：让同步轮询不再扫描 pixels 表
 --   chunks  : 每个非空区块一行；sectors : 每 16×16 个区块（1024×1024 像素）一行
@@ -162,6 +176,8 @@ function ensureColumns(db) {
   const wanted = [
     ['users', 'password_hash', 'TEXT'],
     ['users', 'uid', 'INTEGER'],
+    ['protections', 'hours', 'INTEGER NOT NULL DEFAULT 5'],
+    ['protections', 'kind', "TEXT NOT NULL DEFAULT 'pool'"],
     ['pixels', 'barrier', 'INTEGER NOT NULL DEFAULT 0'],
     ['pixels', 'barrier_expires', 'INTEGER NOT NULL DEFAULT 0'],
     ['user_stats', 'checkin_total', 'INTEGER NOT NULL DEFAULT 0'],

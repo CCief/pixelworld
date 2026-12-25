@@ -185,6 +185,9 @@ function getMeta() {
     regionSize: G.REGION_SIZE,
     maxChunkKeys: G.MAX_CHUNK_KEYS,
     eternalUsers: (G.PERMANENT_PROTECT_USERNAMES || []).slice(),
+    newbieGift: G.NEWBIE_GIFT
+      ? { cards: G.NEWBIE_GIFT.cards, hours: G.NEWBIE_GIFT.hours, hits: G.NEWBIE_GIFT.hits, name: G.NEWBIE_GIFT.name }
+      : null,
   };
 }
 
@@ -198,6 +201,8 @@ function loadInventory(db, userId) {
 
 /** 公开的保护记录（未使用兑换券 mode 为 null；已过期/用尽 active=false） */
 function protectionDto(row, now) {
+  const kind = row.kind || 'pool';
+  const hours = Number(row.hours) || G.PROTECT.hours;
   return {
     id: Number(row.id),
     mode: row.mode || null,
@@ -209,9 +214,41 @@ function protectionDto(row, now) {
     nLeft: Number(row.n_left) || 0,
     createdAt: Number(row.created_at) || 0,
     expiresAt: Number(row.expires_at) || 0,
+    hours,
+    kind,
+    name: kind === 'newbie' ? G.NEWBIE_GIFT.name : G.PROTECT.name,
     active: !!row.mode && Number(row.expires_at) > now && Number(row.n_left) > 0,
     used: !!row.mode,
   };
+}
+
+/**
+ * 新手活动：注册即送 NEWBIE_GIFT.cards 张「新手保护卡」（默认 2 张 24 小时 / 每张 1000 次）。
+ * 与区域保护券同一张表，使用方式一致；kind='newbie'、hours=24、n_left=1000。
+ * 防刷：同一 IP 每 24 小时最多 maxAccountsPerIp 个账号能领到；全服每 24 小时最多送出 dailyCardCap 张。
+ *       超出上限的账号照常注册成功，只是不发卡（返回 0）。
+ */
+function grantNewbieGift(db, userId, ip, now) {
+  const gift = G.NEWBIE_GIFT;
+  if (!gift || !gift.cards) return 0;
+  const since = now - 24 * 3600 * 1000;
+  const ipKey = String(ip || '');
+  const ipAccounts =
+    Number(db.prepare('SELECT COUNT(DISTINCT user_id) AS n FROM gift_grants WHERE ip = ? AND created_at > ?').get(ipKey, since).n) || 0;
+  if (ipAccounts >= (gift.maxAccountsPerIp || 2)) return 0;
+  if (gift.dailyCardCap) {
+    const cardsToday =
+      Number(db.prepare('SELECT COALESCE(SUM(cards), 0) AS n FROM gift_grants WHERE created_at > ?').get(since).n) || 0;
+    if (cardsToday + gift.cards > gift.dailyCardCap) return 0;
+  }
+  const ins = db.prepare(
+    "INSERT INTO protections(user_id, mode, n_total, n_left, created_at, expires_at, hours, kind) VALUES(?, NULL, ?, ?, ?, 0, ?, 'newbie')"
+  );
+  for (let i = 0; i < gift.cards; i++) {
+    ins.run(userId, gift.hits, gift.hits, now, gift.hours);
+  }
+  db.prepare('INSERT INTO gift_grants(ip, user_id, cards, created_at) VALUES(?, ?, ?, ?)').run(ipKey, userId, gift.cards, now);
+  return gift.cards;
 }
 
 function listUserProtections(db, userId, now = Date.now()) {
@@ -839,7 +876,8 @@ function activateProtection(db, userId, input) {
     if (row.mode || Number(row.expires_at) > 0) {
       throw new HttpError(409, 'ALREADY_USED', '这个保护道具已经使用过了');
     }
-    const expiresAt = now + P.hours * 3600 * 1000;
+    const hours = Number(row.hours) || P.hours;
+    const expiresAt = now + hours * 3600 * 1000;
     db.prepare('UPDATE protections SET mode = ?, x1 = ?, y1 = ?, x2 = ?, y2 = ?, expires_at = ? WHERE id = ?').run(
       mode,
       x1,
@@ -1843,6 +1881,7 @@ module.exports = {
   syncView,
   listTasks,
   claimTask,
+  grantNewbieGift,
   publicUser,
   allocateUid,
   formatUid,

@@ -147,7 +147,10 @@ function createLimiter(capacity, refillPerSecond) {
   };
 }
 
-const limitRegister = createLimiter(60, 60 / 3600); // 注册（临时或正式）：每小时 60 个 / IP
+const limitRegister = createLimiter(
+  Number(process.env.REGISTER_BURST || 8), // 注册（防脚本批量注册）：同一 IP 突发 8 个，之后每小时 12 个
+  Number(process.env.REGISTER_PER_HOUR || 12) / 3600
+);
 const limitWrite = createLimiter(240, 6); // 写操作（绘制/商店/任务）：突发 240 次，之后每秒 6 次 / IP
 const limitActivity = createLimiter(120, 2); // 活动上报：突发 120 次，之后每秒 2 次 / IP
 const limitLogin = createLimiter(20, 20 / 60); // 正式账号登录：突发 20 次，之后每 3 秒 1 次 / IP
@@ -156,7 +159,11 @@ const limitSync = createLimiter(300, 6); // 同步轮询：突发 300 次，之�
 function clientIp(req) {
   if (TRUST_PROXY) {
     const xff = req.headers['x-forwarded-for'];
-    if (typeof xff === 'string' && xff.trim()) return xff.split(',')[0].trim();
+    if (typeof xff === 'string' && xff.trim()) {
+      // 代理会在末尾追加真实客户端 IP：取最后一段，避免客户端伪造前面的 X-Forwarded-For 绕过限流/发卡限制
+      const parts = xff.split(',').map((s) => s.trim()).filter(Boolean);
+      if (parts.length) return parts[parts.length - 1];
+    }
     const cf = req.headers['cf-connecting-ip'];
     if (typeof cf === 'string' && cf.trim()) return cf.trim();
     const real = req.headers['x-real-ip'];
@@ -200,7 +207,7 @@ function validatePassword(password) {
 }
 
 /** 正式账号：昵称 + 密码（PBKDF2 加盐哈希存进 users.password_hash），永久有效；同时分配唯一 UID */
-function createRegularAccount(username, password) {
+function createRegularAccount(username, password, ip = '') {
   const now = Date.now();
   const passwordHash = auth.hashPassword(password);
   try {
@@ -211,7 +218,10 @@ function createRegularAccount(username, password) {
           'INSERT INTO users(username, uid, points, last_regen, created_at, expires_at, password_hash) VALUES(?, ?, ?, ?, ?, ?, ?)'
         )
         .run(username, uid, G.START_POINTS, now, now, 0, passwordHash);
-      return { id: Number(info.lastInsertRowid), uid, now };
+      const id = Number(info.lastInsertRowid);
+      // 新手活动：送新手保护卡（同一 IP / 全服有 24 小时上限，防脚本批量注册刷卡）
+      const giftCards = game.grantNewbieGift(db, id, ip, now);
+      return { id, uid, now, giftCards };
     });
   } catch (err) {
     if (/UNIQUE/i.test(String(err && err.message))) {
@@ -315,7 +325,7 @@ async function handleApi(req, res, url, pathname) {
     }
     validatePassword(password);
     if (!limitRegister(ip)) throw new HttpError(429, 'RATE_LIMITED', '注册太频繁，请稍后再试');
-    const created = createRegularAccount(username, password);
+    const created = createRegularAccount(username, password, ip);
     const session = auth.createSession(db, created.id, created.now);
     return sendJson(res, 201, { token: session.token, user: game.getMe(db, created.id) });
   }

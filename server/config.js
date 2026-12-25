@@ -179,6 +179,19 @@ const PROTECT = {
   minRate: 0.5,
 };
 
+// 新手活动：注册即送 2 张「新手保护卡」，每张生效 24 小时、可抵挡 1000 次攻击
+// 用法与区域保护券相同（在商店「我的保护」里点「使用」→ 保护全部像素 或 框选区域），只是时长与次数不同
+// 防刷：同一 IP 每 24 小时最多 maxAccountsPerIp 个账号能领到新手卡；全服每 24 小时最多送出 dailyCardCap 张
+// （超出的账号仍可正常注册并拿到初始积分，只是不发新手卡）
+const NEWBIE_GIFT = {
+  cards: 2,
+  hours: 24,
+  hits: 1000,
+  name: '新手保护卡',
+  maxAccountsPerIp: 2,
+  dailyCardCap: 500,
+};
+
 // 活动统计：探索区域边长（世界坐标每 1000×1000 算一个区域）
 const REGION_SIZE = 1000;
 
@@ -200,6 +213,7 @@ module.exports = {
   MAX_BRUSH_SIZE,
   ERASE_REWARD,
   PROTECT,
+  NEWBIE_GIFT,
   REGION_SIZE,
 
   // 账号 UID：从 0000000001 开始递增分配，最大 2147483647（32 位有符号整数上限）

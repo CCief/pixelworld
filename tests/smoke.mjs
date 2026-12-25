@@ -17,7 +17,7 @@ const port = 0;
 const child = externalBase
   ? null
   : spawn(process.execPath, ['--no-warnings', path.join(root, 'server', 'index.js')], {
-      env: { ...process.env, PORT: String(port), HOST: '127.0.0.1', DATA_DIR: dataDir },
+      env: { ...process.env, PORT: String(port), HOST: '127.0.0.1', DATA_DIR: dataDir, REGISTER_BURST: '10000', REGISTER_PER_HOUR: '1000000' },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
 
@@ -192,6 +192,18 @@ try {
     ok('/api/me returns same uid', meA.status === 200 && meA.data.user.uid === uidA && meA.data.user.uidText === regA.data.user.uidText, meA.data.user);
     const loginUid = await call('POST', '/api/account/login', { body: { username: `B_${suffix}`, password: PASSWORD } });
     ok('login returns same uid', loginUid.status === 200 && loginUid.data.user.uid === uidB, loginUid.data.user);
+
+    // 新手活动：注册送 2 张 24 小时新手保护卡（每张可抵挡 1000 次）
+    const giftA = (regA.data.user.protections || []).filter((p) => p.kind === 'newbie');
+    ok(
+      'new account gets 2 newbie protection cards (24h / 1000 hits each)',
+      regA.data.user.protections.length === 2 &&
+        giftA.length === 2 &&
+        giftA.every((p) => p.hours === 24 && p.nTotal === 1000 && p.nLeft === 1000 && p.used === false && p.expiresAt === 0 && p.name === '新手保护卡'),
+      regA.data.user.protections
+    );
+    const giftB = (regB.data.user.protections || []).filter((p) => p.kind === 'newbie');
+    ok('second account from the same IP still gets the 2 cards (cap = 2 accounts / IP / 24h)', giftB.length === 2, giftB);
 
     const missName = await call('POST', '/api/account/register', { body: { username: '', password: PASSWORD } });
     ok('register requires nickname', missName.status === 400 && missName.data.error.code === 'INVALID_USERNAME', missName.data);
@@ -443,6 +455,8 @@ try {
   {
     const regC = await register(`C_${suffix}`);
     const tC = regC.data.token;
+    const giftC = (regC.data.user.protections || []).filter((p) => p.kind === 'newbie');
+    ok('third account from the same IP gets no newbie cards (anti-farm per-IP cap)', giftC.length === 0, regC.data.user.protections);
     let last;
     const cbx = 1_000_000 + Math.floor(Math.random() * 10_000) * 1000;
     const cby = 1_000_000 + Math.floor(Math.random() * 10_000) * 1000;
@@ -1234,6 +1248,50 @@ try {
     // 超贵保护也能买（不出现 402 NO_POINTS）
     const lockedProt = await call('POST', '/api/shop/buy', { token: lockedToken, body: { itemId: 'protect_pool', n: 100000000 } });
     ok('locked account buys 1e8 protection with 1 point shown', lockedProt.status === 200 && lockedProt.data.points === 1, lockedProt.data);
+  }
+
+  // =========================================================================
+  // 新手保护卡：24 小时 / 1000 次（激活、抵挡、到期失效）
+  // =========================================================================
+  if (!externalBase) {
+    withDb((db) => db.prepare('UPDATE users SET points = 500, last_regen = ? WHERE id = ?').run(Date.now(), idA));
+    const meAnow = await call('GET', '/api/me', { token: tokenA });
+    const card = (meAnow.data.user.protections || []).find((p) => p.kind === 'newbie' && !p.used);
+    ok('newbie card available for activation', !!card && card.hours === 24 && card.nLeft === 1000, card);
+    const EX = 95_000_000;
+    const EY = 95_000_000;
+    const beforeAct = Date.now();
+    const actRes = await call('POST', '/api/shop/use', { token: tokenA, body: { itemId: 'protect_pool', id: card.id, mode: 'area', x1: EX, y1: EY, x2: EX + 2, y2: EY + 2 } });
+    const exp = actRes.data && actRes.data.protection;
+    ok(
+      'activating newbie card gives 24h protection with 1000 hits',
+      actRes.status === 200 &&
+        exp &&
+        exp.hours === 24 &&
+        exp.nLeft === 1000 &&
+        exp.kind === 'newbie' &&
+        exp.expiresAt >= beforeAct + 24 * 3600 * 1000 - 2000 &&
+        exp.expiresAt <= Date.now() + 24 * 3600 * 1000 + 2000,
+      exp
+    );
+    const paintA = await call('POST', '/api/paint', { token: tokenA, body: { x: EX + 1, y: EY + 1, color: 6 } });
+    assert.equal(paintA.status, 200);
+    const atkCard = await call('POST', '/api/paint', { token: tokenB, body: { x: EX + 1, y: EY + 1, color: 9 } });
+    ok(
+      '24h newbie protection blocks attack and consumes 1 hit (1000 -> 999)',
+      atkCard.status === 200 &&
+        atkCard.data.type === 'blocked' &&
+        atkCard.data.blockedBy === 'protection' &&
+        atkCard.data.protection &&
+        atkCard.data.protection.id === card.id &&
+        atkCard.data.protection.nLeft === 999 &&
+        atkCard.data.pixel.ownerId === idA &&
+        atkCard.data.pixel.color === 6,
+      atkCard.data
+    );
+    withDb((db) => db.prepare('UPDATE protections SET expires_at = ? WHERE id = ?').run(Date.now() - 1000, card.id));
+    const atkCardAfter = await call('POST', '/api/paint', { token: tokenB, body: { x: EX + 1, y: EY + 1, color: 9 } });
+    ok('expired newbie card no longer blocks', atkCardAfter.status === 200 && atkCardAfter.data.type === 'painted' && atkCardAfter.data.tookOver === true, atkCardAfter.data);
   }
 
   // 区块 key 上限（兼容保留）
