@@ -1106,6 +1106,28 @@ try {
         { era: eraProt.data, prots: protsAfterErase }
       );
 
+      // 保护只防别人：自己的像素即使有保护，自己也能擦掉（且不消耗保护次数）
+      await call('POST', '/api/paint', { token: ft, body: { x: PX - 2, y: PY - 2, color: 6 } });
+      const ownProtBefore = await pointsNow(ft);
+      const eraOwnProt = await call('POST', '/api/erase', { token: ft, body: { shape: 'rect', x1: PX - 2, y1: PY - 2, x2: PX - 2, y2: PY - 2 } });
+      const protsAfterOwn = await getProts(ft);
+      ok(
+        'owner can erase own pixel even inside own area protection (nLeft unchanged)',
+        eraOwnProt.status === 200 && eraOwnProt.data.erased === 1 && eraOwnProt.data.blocked === 0 && eraOwnProt.data.gained === 0.05 && eraOwnProt.data.points === fmt2(ownProtBefore + 0.05) && protsAfterOwn.find((p) => p.id === buyP1id).nLeft === 99,
+        { era: eraOwnProt.data, prots: protsAfterOwn }
+      );
+      const OSX = RX + 45;
+      const OSY = RY + 45;
+      await call('POST', '/api/paint', { token: et, body: { x: OSX, y: OSY, color: 5 } });
+      await call('POST', '/api/protect', { token: et, body: { x: OSX, y: OSY } });
+      const ownShieldBefore = await pointsNow(et);
+      const eraOwnShield = await call('POST', '/api/erase', { token: et, body: { shape: 'rect', x1: OSX, y1: OSY, x2: OSX, y2: OSY } });
+      ok(
+        'owner can erase own pixel even with shield on it',
+        eraOwnShield.status === 200 && eraOwnShield.data.erased === 1 && eraOwnShield.data.blocked === 0 && eraOwnShield.data.gained === 0.05 && eraOwnShield.data.points === fmt2(ownShieldBefore + 0.05),
+        eraOwnShield.data
+      );
+
       // ---- 全体保护（保护自己当前拥有的所有像素） ----
       const buyP2 = await call('POST', '/api/shop/buy', { token: ft, body: { itemId: 'protect_pool', n: 50 } });
       ok('buy second protection n=50 with formula price', buyP2.status === 200 && buyP2.data.charged === expectProtectPrice(50) && buyP2.data.protection.nLeft === 50, buyP2.data);

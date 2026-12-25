@@ -738,6 +738,13 @@
     return null;
   }
 
+  /** 擦除时是否被挡下：保护只防别人，自己的像素即使有护盾/屏障/保护也能自己擦 */
+  function eraseBlockedReason(p, x, y, now = Date.now()) {
+    if (!p) return null;
+    if (state.me && p.ownerId === state.me.id) return null;
+    return pixelProtectedReason(p, x, y, now);
+  }
+
   function drawShapeAnchor(px, py, zoom, color) {
     const size = Math.max(zoom, 6);
     ctx.lineWidth = 2.5;
@@ -832,7 +839,7 @@
         if (!p) continue;
         const px = sxOf(cx);
         const py = syOf(cy);
-        if (pixelProtectedReason(p, cx, cy)) {
+        if (eraseBlockedReason(p, cx, cy)) {
           ctx.fillStyle = 'rgba(251, 191, 36, 0.18)';
           ctx.fillRect(px, py, zoom, zoom);
           ctx.strokeStyle = 'rgba(251, 191, 36, 0.85)';
@@ -1941,7 +1948,7 @@
       h(
         'p',
         { class: 'shop-foot' },
-        '提示：护盾 / 厚护盾 / 屏障 点击「使用」后再点击你自己的像素生效；区域保护在「我的保护」里点「使用」选择保护全部像素或框选区域。擦除类工具在「画笔」菜单里，不消耗积分，擦除无保护像素还能获得积分。'
+        '提示：护盾 / 厚护盾 / 屏障 点击「使用」后再点击你自己的像素生效；区域保护在「我的保护」里点「使用」选择保护全部像素或框选区域。擦除类工具在「画笔」菜单里，不消耗积分，擦除像素还能获得积分（自己的像素带保护也能擦，保护只挡别人）。'
       )
     );
     if (keepFocus) {
@@ -2302,7 +2309,7 @@
       `<b>区域保护</b>（商店里自选次数）：购买前填写次数 n（${P.minN} ~ ${formatInt(P.maxN)}），价格 = n × max(0.5, 1 − 0.5×√(n/676767))（保留两位小数）。购买后在「我的保护」点「使用」，可选「保护我当前拥有的全部像素」或「在画布上框选一个矩形区域」；生效后持续 <b>${P.hours} 小时</b>，期间共抵挡 n 次攻击（被挡下的修改颜色不变，仍然消耗攻击者积分）。生效中的区域会在地图上显示蓝色虚线框，所有对被保护像素的攻击都会<b>优先消耗区域/全体保护</b>，其次才是屏障、护盾。`,
       `画笔菜单：左下角「画笔」按钮展开工具菜单，集中了 绘制 / 护盾 / 线画笔 / 面画笔 / 线擦除 / 面擦除。选中线画笔或线擦除时，菜单下方可调<b>粗细</b>（1 ~ ${maxBrush} 格，方形笔刷向四周扩展）。所有两点工具都是：点第一个点 → 移动鼠标实时预览 → 点第二个点执行；Esc 或右键取消。`,
       `线画笔 / 面画笔：线画笔画两点之间的直线（支持斜线，中心线最长 <b>${maxLine} 格</b>）；面画笔以两点为对角画长方形（最多 <b>${formatInt(maxRect)} 格</b>）；单次笔划（含粗细扩展）最多 <b>${formatInt(maxShape)} 格</b>。每格按绘制规则消耗 ${m.paintCost} 积分，已经是目标颜色的格子跳过不扣分；受保护的格子会被挡下（仍扣 1 积分/格）。`,
-      `擦除（线擦除 / 面擦除）：<b>不消耗积分</b>，可以擦除任意玩家（包括你自己）<b>没有保护</b>的像素，每擦掉 1 格获得 <b>+${rw} 积分</b>（到积分上限为止）。带护盾、屏障、区域保护或全体保护的像素无法被擦除（预览显示橙色边框）；空格子跳过。被擦空的区块会自动从地图上消失。`,
+      `擦除（线擦除 / 面擦除）：<b>不消耗积分</b>，可以擦除任意玩家（包括你自己）的像素，每擦掉 1 格获得 <b>+${rw} 积分</b>（到积分上限为止）。<b>自己的像素即使有护盾、屏障、区域保护或全体保护也能擦</b>（保护只防别人）；别人带护盾、屏障、区域保护或全体保护的像素无法被擦除（预览显示橙色边框）；空格子跳过。被擦空的区块会自动从地图上消失。`,
       `绘制 / 改色：点击任意像素消耗 <b>${m.paintCost} 积分</b>；如果目标颜色和当前一样，不扣分。`,
       `占领：覆盖别人<b>没有保护</b>的像素后，这个像素就归你了。`,
       `护盾：给自己已有的像素加护盾，<b>${m.shieldCost} 积分 = 1 层</b>，可以无限叠加；给自己的像素改色时，护盾和屏障会保留。`,
@@ -2624,7 +2631,7 @@
         empty += 1;
         continue;
       }
-      if (pixelProtectedReason(p, x, y)) {
+      if (eraseBlockedReason(p, x, y)) {
         blocked += 1;
         continue;
       }
@@ -2668,7 +2675,7 @@
       const a = state.lineStart;
       if (!a) {
         return isErase
-          ? `${info.name}${suffix}：点击画布选择起点 · 擦除无保护像素每个 +${rw} 积分（不消耗积分）· 受保护像素无法擦除 · Esc / 右键取消`
+          ? `${info.name}${suffix}：点击画布选择起点 · 擦除每个 +${rw} 积分（不消耗积分）· 自己的像素有保护也能擦 · 别人受保护的像素擦不掉 · Esc / 右键取消`
           : `${info.name}${suffix}：点击画布选择起点 · 每格 ${cost.paint} 积分${isLineTool ? ` · 最长 ${maxLineLen()} 格` : ` · 最多 ${formatInt(maxRectPixels())} 格`} · Esc / 右键取消`;
       }
       if (!onPixel) return `${info.name}${suffix}：把鼠标移到终点位置预览 · Esc / 右键取消`;
@@ -3169,7 +3176,7 @@
     for (const [cx, cy] of plan.cells) {
       const p = getPixelAt(cx, cy);
       if (!p) continue;
-      if (pixelProtectedReason(p, cx, cy)) {
+      if (eraseBlockedReason(p, cx, cy)) {
         blocked += 1;
         continue;
       }

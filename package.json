@@ -1,6 +1,6 @@
 {
   "name": "pixelworld",
-  "version": "1.9.1",
+  "version": "1.9.2",
   "private": true,
   "description": "PixelWorld - 一亿 × 一亿的多人公共像素画布（32 色纯色+淡色、账号 UID、积分锁定、最大缩小 0.2×、gzip/长期缓存省流量；本机 Node.js 零依赖后端 + SQLite，经 SakuraFrp 内网穿透发布）",
   "main": "server/index.js",

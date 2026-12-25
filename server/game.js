@@ -1518,10 +1518,12 @@ function eraseShape(db, userId, input) {
         skipped += 1;
         continue;
       }
+      // 保护只防别人：自己的像素即使有护盾 / 屏障 / 区域保护也能自己擦掉（不消耗保护次数）
       const protectedBy =
-        (Number(existing.shields) || 0) > 0 ||
-        activeBarrier(existing, now) > 0 ||
-        !!pickProtection(protections, x, y, existing.owner_id, now);
+        Number(existing.owner_id) !== userId &&
+        ((Number(existing.shields) || 0) > 0 ||
+          activeBarrier(existing, now) > 0 ||
+          !!pickProtection(protections, x, y, existing.owner_id, now));
       if (protectedBy) {
         blocked += 1;
         continue;
