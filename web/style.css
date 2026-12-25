@@ -573,13 +573,14 @@ button {
 
 .palette {
   display: grid;
-  grid-template-columns: repeat(8, 24px);
+  /* 桌面端 16 列 × 2 行：上排 16 种纯色，下排 16 种淡色；窄屏在下面的媒体查询里改成 8 列 × 4 行 */
+  grid-template-columns: repeat(16, 21px);
   gap: 4px;
 }
 
 .swatch {
-  width: 24px;
-  height: 24px;
+  width: 21px;
+  height: 21px;
   padding: 0;
   border: 1px solid rgba(255, 255, 255, 0.2);
   border-radius: 6px;

@@ -615,7 +615,7 @@ function touchActivity(db, userId, input) {
     const day = dayKey(now);
     const online = clampInt(input.online, 0, 60);
     const inspected = clampInt(input.inspected, 0, 100000);
-    const paletteMask = clampInt(input.paletteMask, 0, 0xffff);
+    const paletteMask = clampInt(input.paletteMask, 0, 0xffffffff); // 32 种颜色 → 32 位 bitmask
 
     const stats = loadStats(db, userId);
     const daily = loadDaily(db, userId, day);

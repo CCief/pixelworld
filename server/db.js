@@ -202,6 +202,7 @@ function openDb(file) {
   db.exec('UPDATE users SET expires_at = 0 WHERE expires_at <> 0; UPDATE sessions SET expires_at = 0 WHERE expires_at <> 0;');
   db.prepare("INSERT OR IGNORE INTO kv(k, v) VALUES('rev', '0')").run();
   backfillCanvasIndex(db);
+  migratePalette32(db);
   return db;
 }
 
@@ -225,6 +226,52 @@ function backfillCanvasIndex(db) {
        FROM chunks GROUP BY CAST(cx / ? AS INTEGER), CAST(cy / ? AS INTEGER)`
     ).run(sectorChunks, sectorChunks, sectorChunks, sectorChunks);
   }
+}
+
+// 调色板 16 色 → 32 色（0~15 纯色 + 16~31 淡色）的一次性升级：
+// 把旧颜色索引换成新调色板里最接近的颜色（尽量保持原来的观感），重映射调色盘 bitmask，
+// 并把所有区块/扇区的 rev 置为同一个更大的新值，让在线客户端下次同步时重新拉取颜色。
+// 旧 → 新：白 0→0 / 浅灰 1→18 / 中灰 2→2 / 深灰 3→17 / 黑 4→1 / 红 5→4 / 橙 6→5 /
+//          黄 7→6 / 草绿 8→7 / 青绿 9→9 / 天蓝 10→10 / 蓝 11→11 / 紫 12→13 /
+//          粉 13→14 / 棕 14→3 / 米 15→16
+const PALETTE_32_MAP = [0, 18, 2, 17, 1, 4, 5, 6, 7, 9, 10, 11, 13, 14, 3, 16];
+const PALETTE_32_MARK = 'palette_32';
+
+function remapLegacyPaletteMask(mask) {
+  const m = Number(mask) || 0;
+  let out = 0;
+  for (let i = 0; i < PALETTE_32_MAP.length; i++) {
+    if (m & (1 << i)) out |= 1 << PALETTE_32_MAP[i];
+  }
+  return out | 0;
+}
+
+function migratePalette32(db) {
+  if (db.prepare('SELECT v FROM kv WHERE k = ?').get(PALETTE_32_MARK)) return;
+  tx(db, () => {
+    const setColor = db.prepare('UPDATE pixels SET color = ? WHERE color = ?');
+    for (let old = 0; old < PALETTE_32_MAP.length; old++) {
+      if (PALETTE_32_MAP[old] !== old) setColor.run(PALETTE_32_MAP[old], old);
+    }
+    for (const table of ['user_stats', 'user_daily']) {
+      const rows = db.prepare(`SELECT rowid AS rid, palette_mask AS mask FROM ${table}`).all();
+      const upd = db.prepare(`UPDATE ${table} SET palette_mask = ? WHERE rowid = ?`);
+      for (const row of rows) {
+        const next = remapLegacyPaletteMask(row.mask);
+        if (next !== (Number(row.mask) || 0)) upd.run(next, row.rid);
+      }
+    }
+    // 只有画布上已有像素时才需要推进 rev（全新空库保持 rev = 0，首个像素仍是 1）
+    const hasPixels = Number(db.prepare('SELECT COUNT(*) AS n FROM pixels').get().n) > 0;
+    if (hasPixels) {
+      const revRow = db.prepare("SELECT v FROM kv WHERE k = 'rev'").get();
+      const nextRev = (Number(revRow && revRow.v) || 0) + 1;
+      db.prepare('UPDATE chunks SET rev = ?').run(nextRev);
+      db.prepare('UPDATE sectors SET rev = ?').run(nextRev);
+      db.prepare("UPDATE kv SET v = ? WHERE k = 'rev'").run(String(nextRev));
+    }
+    db.prepare("INSERT OR REPLACE INTO kv(k, v) VALUES(?, '1')").run(PALETTE_32_MARK);
+  });
 }
 
 /**

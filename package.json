@@ -1,8 +1,8 @@
 {
   "name": "pixelworld",
-  "version": "1.7.0",
+  "version": "1.8.0",
   "private": true,
-  "description": "PixelWorld - 一亿 × 一亿的多人公共像素画布（本机 Node.js 零依赖后端 + SQLite，经 SakuraFrp 内网穿透发布：画笔展开菜单、面画笔、粗细直线、线/面擦除赚积分、区域/全体保护道具）",
+  "description": "PixelWorld - 一亿 × 一亿的多人公共像素画布（32 色纯色+淡色、最大缩小 0.2×、gzip/长期缓存省流量；本机 Node.js 零依赖后端 + SQLite，经 SakuraFrp 内网穿透发布）",
   "main": "server/index.js",
   "scripts": {
     "start": "node --no-warnings server/index.js",

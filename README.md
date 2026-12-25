@@ -1,8 +1,8 @@
 # PixelWorld · 亿万像素画布
 
-一张 **100,000,000 × 100,000,000** 的公共像素画布（坐标 `0 ~ 99,999,999`，共 16 种颜色）。
+一张 **100,000,000 × 100,000,000** 的公共像素画布（坐标 `0 ~ 99,999,999`，共 32 种颜色：16 种纯色 + 16 种淡色）。
 注册账号（昵称 + 密码）后，用积分控制任意像素、给像素叠加护盾/屏障/区域保护，还可以在商店买道具和画笔、用擦除工具把无保护像素擦掉换积分。
-当前版本 `1.7.0`。
+当前版本 `1.8.0`。
 
 - **当前部署：本机 Node 后端 + SakuraFrp 内网穿透** —— 后端 `server/`（零依赖，SQLite 存于 `data/pixelworld.db`）监听 `127.0.0.1:32768`，SakuraFrp 隧道（合肥节点 `frp-end.com:20075`，已开「自动 HTTPS」）转发到该端口；**页面和接口同源**，一个地址全包：
   - **线上入口**：<https://frp-end.com:20075/>（自签证书，首次访问需点「高级 → 继续前往」）
@@ -22,7 +22,18 @@
 
 ---
 
-## 本版（1.7.0）新内容：擦除 / 面画笔 / 画笔菜单 / 区域保护
+## 本版（1.8.0）新内容：32 色（纯色 + 淡色）/ 缩放 0.2× / 省流量优化
+
+| 改动 | 实现 |
+| --- | --- |
+| 32 种颜色 | `COLORS` 扩为 32 色：**0~15 纯色**（高饱和纯正色：白 黑 灰 棕 红 橙 黄 黄绿 绿 青绿 天蓝 蓝 靛蓝 紫 粉 玫红），**16~31 淡色**（对应的浅一档颜色，保留明显饱和度）。调色盘桌面端 16 列 × 2 行（上排纯色、下排淡色），窄屏 8 列；悬停提示「纯色 / 淡色 · 名称 #HEX」 |
+| 旧数据自动迁移 | 启动时 `migratePalette32()` 一次性把旧 16 色像素按映射表换成新调色板里最接近的颜色（白→0、浅灰→18、中灰→2、深灰→17、黑→1、红→4、橙→5、黄→6、草绿→7、青绿→9、天蓝→10、蓝→11、紫→13、粉→14、棕→3、米→16），重映射 `palette_mask`（16 位→32 位），把所有区块/扇区 rev 统一推进（在线客户端下次同步自动拿到新颜色）；`kv('palette_32')` 作幂等标记。升级前整库备份在 `data/backup-before-palette32/` |
+| 缩放上限 0.2× | 最少缩到 **0.2 倍**（`MIN_ZOOM = 0.2`）；服务端 `MAX_META_SPAN_CHUNKS` 32 → **320**、`MAX_CHUNK_META` 1024 → 4096，0.2× 下即使在 4K 屏上单次同步也能覆盖完整视野（超出仍收敛到视野中心并标 `truncated`） |
+| 省流量 | ① 足够大的 JSON 响应（≥1KB）和静态文本（HTML/CSS/JS）启用 **gzip**（app.js 约 139KB → 约 37KB）；② 带 `?v=` 的静态资源 `Cache-Control: immutable, max-age=1年` + `ETag`，刷新/重开页面**不再重复下载**，`index.html` 走 ETag/304；③ 轮询放慢为活跃 6 秒 / 空闲 20 秒（活跃窗口 30 秒）；④ `more:true` 追拉从 40ms 改为 350ms 一批；⑤ 拖动平移时的刷新防抖 160ms → 300ms；⑥ 活动上报 30 秒 → **60 秒**一次，「观察像素 / 调色盘变化」即时上报最小间隔 4 秒 → **20 秒**，跨区域上报最少隔 5 秒；⑦ 自动刷新任务列表节流 **15 秒**（原来鼠标扫过新像素时每 4~5 秒就会额外发 `/api/activity` + `/api/tasks`）；⑧ `/api/sync` 的 `have` 只带当前视野内已缓存区块，来回平移不重复下载 |
+
+---
+
+## 历史版本（1.7.0）：擦除 / 面画笔 / 画笔菜单 / 区域保护
 
 | 需求 | 实现 |
 | --- | --- |
@@ -78,26 +89,22 @@
 
 | 内容 | 存放位置 | 说明 |
 | --- | --- | --- |
-| 账号、积分、像素、护盾/屏障、会话令牌、任务进度、背包、探索区域 | **Cloudflare D1** 数据库 `pixelworld-db` | 表：`users` / `sessions` / `pixels` / `chunks` / `sectors` / `kv` / `user_stats` / `user_daily` / `task_claims` / `user_regions` / `inventory`；`_guard` 仅用于写入并发保护。`chunks / sectors` 只是 `pixels` 的索引（可从 `pixels` 重建） |
+| 账号、积分、像素、护盾/屏障/保护、会话、任务进度、背包、探索区域 | 本机 SQLite **`data/pixelworld.db`**（WAL 模式） | 表：`users` / `sessions` / `pixels` / `chunks` / `sectors` / `kv` / `user_stats` / `user_daily` / `task_claims` / `user_regions` / `inventory` / `protections`；`chunks / sectors` 只是 `pixels` 的索引（可从 `pixels` 重建） |
 | 当前登录凭据 | 浏览器 `localStorage["pw_token"]` | 刷新/重开浏览器自动恢复；退出只注销当前设备，正式账号随时可用昵称密码重新登录 |
-| 后端地址（可选覆盖） | `web/config.js` 的 `window.PIXELWORLD_API_BASE`，或浏览器 `localStorage["pw_api_base"]` | 当前指向 `https://pixelworld-canvas.pages.dev`（末尾不要加斜杠） |
-| 静态页面（HTML/CSS/JS） | Cloudflare Pages（`web/`）+ GitHub Pages（`web/`） | 只有代码，无玩家数据 |
-| 迁移前本机快照（只读） | `data/pixelworld.db`（已 `.gitignore`） | 本地 Node 模式（`npm start`）仍然用它；不再对外提供服务 |
+| 后端地址（可选覆盖） | `web/config.js` 的 `window.PIXELWORLD_API_BASE` 或浏览器 `localStorage["pw_api_base"]` | 当前留空 = 与页面同源（穿透地址） |
+| 静态页面（HTML/CSS/JS） | `web/`，由后端同源托管；同一份文件也随 push 自动发布到 GitHub Pages（只做跳转） | 只有代码，无玩家数据 |
+| 备份 | `data/backup-before-palette32/`（改 32 色前的整库备份）、`data/pixelworld.from-d1.db`、`data/d1-backup-2026-12-25.sql` | `data/` 已 `.gitignore`；备份时把 `pixelworld.db`、`pixelworld.db-wal`、`pixelworld.db-shm` 一起复制（或停掉后端后复制 `.db`） |
 
-**备份 / 导出 D1 数据**：
-
-```bash
-npx wrangler d1 export pixelworld-db --remote --output backup.sql
-```
+> 历史：早期曾用 Cloudflare Pages Functions + D1，后数据已完整导出并迁移到本机 SQLite（`data/pixelworld.from-d1.db`、`data/d1-backup-2026-12-25.sql` 为当时的导出备份）。
 
 ---
 
-## 玩法规则（数值在 `functions/_lib/config.js` 和 `server/config.js`，两边保持一致）
+## 玩法规则（数值都在 `server/config.js`）
 
 | 项目 | 默认值 | 说明 |
 | --- | --- | --- |
 | 画布 | 1 亿 × 1 亿 | 稀疏存储（64×64 区块），只保存被涂过的像素 |
-| 颜色 | 16 种 | `COLORS` |
+| 颜色 | 32 种（16 纯色 + 16 淡色） | `COLORS`：0~15 纯色，16~31 淡色 |
 | 账号 | 永久有效 | 昵称 2~16 位中文/字母/数字/下划线/短横线 + 密码 6~64 位；任意设备可凭密码登录；昵称全局唯一（不区分大小写）。**忘记密码无法找回** |
 | 初始积分 | 20 | 注册即送 |
 | 积分恢复 | 每 15 秒 +1，**持有上限 50,000** | 离线时间也会累积，到上限为止；任务奖励也受该上限约束 |
@@ -155,18 +162,18 @@ npx wrangler d1 export pixelworld-db --remote --output backup.sql
 
 ---
 
-## 日常维护（Cloudflare）
+## 日常维护（本机后端 + SakuraFrp 穿透）
 
-本机已用 `wrangler login` 登录账号 `cciefx@gmail.com`（账号 ID `664d057242de2ddf14f64e905ae09e6a`）；配置在 `wrangler.toml`（项目名 `pixelworld-canvas`，输出目录 `web/`，D1 绑定 `DB` → `pixelworld-db`）。
-
-| 想做什么 | 命令 |
+| 想做什么 | 做法 |
 | --- | --- |
-| 改了前端或 `functions/` 后发布 | `npm run deploy`（= `wrangler pages deploy`，自动打包 `web/` + `functions/` + D1 绑定） |
-| 本地模拟 Cloudflare 环境（含本地 D1） | 见下方「本地模式」 |
-| 查看线上数据 | `npx wrangler d1 execute pixelworld-db --remote --command "SELECT COUNT(*) FROM pixels"` |
-| 查看线上表结构 | 见 `cloudflare/schema.sql` |
-| 把本机 `data/pixelworld.db` 全量同步到 D1 | `npm run seed` 生成 `cloudflare/seed.sql`，再 `npx wrangler d1 execute pixelworld-db --remote --file=cloudflare/seed.sql`（⚠️ 会先 `DELETE` 数据表再写入，是覆盖操作，先导出备份） |
-| 重新登录 Cloudflare | `npx wrangler login` |
+| 启动网站后端 | 双击 `start-frp.cmd`（`PORT=32768 HOST=127.0.0.1 TRUST_PROXY=1 node server/index.js`），同时保持 SakuraFrp 运行 |
+| 改完代码后生效 | 重启后端进程；`web/` 静态文件即时生效，但 `server/` 代码需要重启；改了 `web/index.html` 的 `?v=` 版本号后用户刷新页面即可拿到新资源（页面自动重新拉取带新版本号的 JS/CSS） |
+| 查看线上数据 | 直接查 `data/pixelworld.db`（例：`node -e "const{DatabaseSync}=require('node:sqlite');console.log(new DatabaseSync('data/pixelworld.db').prepare('SELECT COUNT(*) c FROM pixels').get())"`） |
+| 备份数据库 | 停后端后复制 `data/pixelworld.db`（连同同名 `-wal` / `-shm` 一起复制更稳） |
+| 跑测试 | `npm test`（222 项冒烟，临时库不吃正式数据）；并发测试见下方 |
+| 给某个账号加/改积分 | `node -e "const{DatabaseSync}=require('node:sqlite');const db=new DatabaseSync('data/pixelworld.db');db.prepare('UPDATE users SET points = points + ? WHERE username = ?').run(20000,'昵称');db.close()"`；对方刷新页面或下一次操作后看到新积分 |
+
+### 历史运维记录（Cloudflare 时期，阶段已过）
 
 ### 2026-12-24 线上 D1 增量迁移（已执行）
 
@@ -195,34 +202,31 @@ D1 没有交互式事务，所以写操作采用「乐观并发 + `_guard` 断�
 
 ---
 
-## 本地模式（可选，不依赖 Cloudflare）
+## 本地模式 / 测试
 
-要求 **Node.js >= 22.5**（自带 `node:sqlite`，零 npm 依赖；仅 `wrangler` 是 devDependency）。
+要求 **Node.js >= 22.5**（自带 `node:sqlite`，零 npm 依赖）。
 
 ```bash
-npm start            # http://localhost:8787 ，读写 data/pixelworld.db（启动时自动为旧库补齐新列并回填 chunks/sectors）
+npm start            # http://localhost:8787 ，读写 data/pixelworld.db（启动时自动补齐新列/回填 chunks/sectors/迁移调色板）
 npm run dev          # 改服务端代码自动重启
-npm test             # 178 项 API 冒烟测试（自动起 Node 后端 + 临时库）
+npm test             # 222 项 API 冒烟测试（自动起 Node 后端 + 临时库，不碰正式数据）
 ```
 
-本地模拟 Cloudflare（D1）验证：
+并发 / 线上只读探测：
 
 ```bash
-npx wrangler d1 execute pixelworld-db --local --file=cloudflare/schema.sql
-npx wrangler pages dev --port 8788 --ip 127.0.0.1
-SMOKE_BASE=http://127.0.0.1:8788 node tests/smoke.mjs            # 127 项（外部模式跳过直接改库的用例）
-SMOKE_BASE=http://127.0.0.1:8788 node tests/cloud-concurrency.mjs # 20 项并发测试
+SMOKE_BASE=http://127.0.0.1:32768 node tests/cloud-concurrency.mjs   # 20 项并发测试（会注册测试账号并写随机位置，别频繁对正式库跑）
 ```
 
-打开 `http://localhost:8787` 时前端会自动走同源后端（忽略 `config.js` 里的云端地址），不会污染线上数据。
+> `SMOKE_BASE` 指向正式环境时，冒烟测试里依赖直接改 SQLite 的用例会自动跳过（`node tests/smoke.mjs` 用临时库则全跑）。
 
 ### 测试
 
 | 命令 | 说明 |
 | --- | --- |
-| `npm test` | 本地 Node 后端 178 项 API 测试（账号/登录、绘制/护盾/屏障、商店/道具、线画笔、随机日常、连续签到、活动统计、积分上限、每日重置、同步快路径 `unchanged`/扇区签名/视野收敛、静态文件等） |
-| `SMOKE_BASE=https://pixelworld-canvas.pages.dev node tests/smoke.mjs` | 对已部署环境跑同一套测试（云端 127 项，跳过需直接改 SQLite 的用例；会建测试账号并写像素，别频繁跑） |
-| `SMOKE_BASE=http://127.0.0.1:8788 node tests/cloud-concurrency.mjs` | 20 项并发测试：30 并发落笔恰好 20 成功、抢同一格、64 区块 key、并发领签到只成功一次、24 并发买 1 积分护盾恰好 20 次成功、8 并发活动不丢在线秒数、活动+领取并发合并不丢统计 |
+| `npm test` | 本地 Node 后端 222 项 API/静态文件测试（32 色与旧色迁移、账号/登录、绘制/护盾/屏障/擦除/画笔、商店/道具/区域保护、任务、同步快路径 `unchanged`/扇区签名/视野收敛、gzip/ETag/缓存头、限流等） |
+| `SMOKE_BASE=http://127.0.0.1:32768 node tests/smoke.mjs` | 对运行中的线上后端跑同一套测试（跳过需直接改 SQLite 的用例；会建测试账号并写像素，别频繁跑） |
+| `SMOKE_BASE=http://127.0.0.1:32768 node tests/cloud-concurrency.mjs` | 20 项并发测试：30 并发落笔恰好 20 成功、抢同一格、64 区块 key、并发领签到只成功一次、24 并发买 1 积分护盾恰好 20 次成功、8 并发活动不丢在线秒数、活动+领取并发合并不丢统计 |
 
 ---
 
@@ -246,10 +250,10 @@ server/                  ★ 线上后端（本机 Node.js，零依赖；SQLite 
   index.js / game.js / auth.js / db.js / config.js / errors.js
 start-frp.cmd            一键启动线上后端（PORT=32768, HOST=127.0.0.1, TRUST_PROXY=1）
 scripts/restore-d1-export.cjs  把早年 Cloudflare D1 导出 SQL 还原成本地 SQLite（历史迁移用）
-tests/smoke.mjs          API 冒烟测试（218 项，自动起临时 Node 后端）
+tests/smoke.mjs          API 冒烟测试（222 项，自动起临时 Node 后端；含 gzip/ETag/缓存头与 32 色校验）
 tests/cloud-concurrency.mjs  并发/边界测试
 .github/workflows/pages.yml  push 时自动发布 web/ 到 GitHub Pages
-data/                    SQLite 数据库与备份（已 .gitignore）
+data/                    SQLite 数据库（pixelworld.db）与备份（backup-before-palette32/ 等，已 .gitignore）
 ```
 
 ---
@@ -269,7 +273,7 @@ data/                    SQLite 数据库与备份（已 .gitignore）
 | POST | `/api/line` | `{x1, y1, x2, y2, color, thickness?}`；需已拥有线画笔，粗细 1~16，中心线最长 256 格、扩展后最多 4096 格；返回 `{type:'line', thickness, charged, cells, changed, skipped, blocked, protectionHits, tookOver, pixels[], chunkRevs, ...}` |
 | POST | `/api/rect` | `{x1, y1, x2, y2, color}`；需已拥有面画笔，矩形最多 4096 格；返回格式同 `/api/line`（`type:'rect'`） |
 | POST | `/api/erase` | `{shape:'line'|'rect', x1, y1, x2, y2, thickness?}`；擦除无保护像素，每格 +0.05 积分（不扣分）；返回 `{type:'erase', erased, blocked, skipped, reward, fullReward, gained, capped, erasedCells, chunkRevs, points, ...}` |
-| POST | `/api/activity` | `{online, cx, cy, inspected, paletteMask}`；免费活动上报（在线秒数上限 60/次），返回 `{ok, newRegion, day, daily}` |
+| POST | `/api/activity` | `{online, cx, cy, inspected, paletteMask}`；免费活动上报（在线秒数上限 60/次；`paletteMask` 为 32 位颜色位图，上限 `0xffffffff`），返回 `{ok, newRegion, day, daily}` |
 | POST | `/api/shop/buy` | `{itemId}`；普通道具扣积分购买；`{itemId:'protect_pool', n}` 按公式价格购买区域保护券，返回 `{type:'protection_bought', protection, protections, charged, points, ...}`；重复购一次性道具 409 `ALREADY_OWNED`，非法 n 400 `INVALID_N` |
 | POST | `/api/shop/use` | 普通道具：`{itemId, x, y}` → `{type:'item_used', pixel, chunkRev, inventory, points, ...}`；区域保护券：`{itemId:'protect_pool', id, mode:'all'|'area', x1,y1,x2,y2?}` → `{type:'protection_activated', protection, protections, publicProtections, points, ...}`（5 小时有效，已用券再次使用 409 `ALREADY_USED`） |
 | GET | `/api/tasks` | 5 个每日任务（1 签到 + 4 随机）+ 16 个成就，含 `progress/target/reward/unit/claimed/claimable` |
@@ -284,10 +288,11 @@ data/                    SQLite 数据库与备份（已 .gitignore）
 
 - **首屏一次请求**：`/api/sync` + `bootstrap:true` 一次返回账号、世界参数、当前视野像素、任务进度与背包。
 - **乐观更新**：绘制/加护盾/用道具/画直线先在本地落色、扣分、更新背包并重绘，界面立即响应；后端确认后校正，失败回滚并提示。
-- **轮询合并 + 写入优先**：每 4 秒只发 1 个 `/api/sync`，有未完成写入时暂停轮询；积分恢复倒计时本地推进。轮询带 `rev / sig / view`：没变化时服务器只读 1 行 `kv` 返回 `unchanged`；别处改动而自家视野签名未变时也只读几行扇区；只有视野内真的变了才回完整快照。
-- **视野上限**：最小缩放保证视野最多横跨 16×16 个区块（1024×1024 像素），窗口尺寸变化时也会自动重新夹紧；服务器端另有 32 区块跨度的硬收敛（超出返回 `truncated:true`）。
+- **轮询合并 + 写入优先 + 自适应节奏**：只发 1 个 `/api/sync`；最近 30 秒内有变化（或自己刚操作）时每 6 秒一次，平静时每 20 秒一次（页面隐藏时不请求）；有未完成写入时暂停轮询；积分恢复倒计时本地推进。轮询带 `rev / sig / view`：没变化时服务器只回约 40 字节的 `{unchanged:true, rev, sig}`；别处改动而自家视野签名未变时也只读几行扇区；只有视野内真的变了才回完整快照；一次最多带 64 个区块，没拉完时（`more:true`）隔 350ms 再拉下一批。
+- **视野与缩放**：默认 ×8，可放大到 ×64，**最多缩小到 ×0.2**；视野跨度超过 320×320 个区块时服务端收敛到视野中心并标 `truncated`。
+- **省流量**：大 JSON / 静态文本 gzip；`?v=` 资源 `immutable` 缓存 + ETag，刷新页面不重复下载；`index.html` 走 ETag/304；活动上报每 60 秒一次（观察像素/调色盘变化至少隔 20 秒再报、跨区域至少隔 5 秒），任务列表自动刷新至少隔 15 秒。
 - **出错退避**：请求失败时轮询间隔指数退避（2s → 60s），横幅显示服务器给的错误原因（如 `DB_QUOTA` 今日额度用完）；恢复成功后自动清零。
-- **活动上报**：每 2 秒累计在线秒数，约每 15 秒或切换探索区域时 `POST /api/activity`（页面隐藏时 keepalive 补报），随后刷新任务进度。
+- **活动上报**：每 2 秒累计在线秒数，满 **60 秒**或切换探索区域（至少隔 5 秒）时 `POST /api/activity`（页面隐藏时 keepalive 补报），随后按 15 秒节流刷新任务进度。
 - **商店/任务抽屉**：右上角按钮带可领取角标；抽屉保持打开时仍可在画布上操作。
 - **线画笔**：工具栏「线画笔」未购买时带「未购买」标记并引导去商店；选中后第一次点击定起点，移动鼠标时在 canvas 上实时绘制预览（白/青锚点、半透明目标色、橙色=会击中护盾/屏障、灰色=同色跳过、红色虚线=超过 256 格），提示栏同步显示格数/预计消耗；第二次点击落笔，Esc/右键取消。
 
@@ -295,11 +300,11 @@ data/                    SQLite 数据库与备份（已 .gitignore）
 
 ## 已知限制与安全提示
 
-- **中国大陆直连 Cloudflare** 可能握手较慢（实测直连约 1~2 秒，走代理约 0.8 秒）；海外玩家体验更好。若需照顾无代理的国内朋友，可加香港/新加坡轻量服务器中转。
-- **Cloudflare 免费额度**：Pages Functions 10 万请求/天，D1 500 万行读/天、10 万行写/天。1.4.0 的索引表 + `unchanged` 快路径把空转轮询压到每次约 1~4 行读取；若在线人数继续增长，首先会碰到 **D1 写额度**（每次落笔约 8~10 行写入；活动上报每 15 秒约 4 行），可调大 `ACTIVITY_REPORT_SECONDS`、合并活动上报，或升级 Workers Paid（$5/月，含 250 亿行读/月、5000 万行写/月）。**额度耗尽时 D1 会在 UTC 0 点（北京时间 08:00）重置**，期间接口返回 503 `DB_QUOTA`。
+- **能否访问取决于本机 + 隧道**：电脑需开机并运行后端与 SakuraFrp；隧道域名/节点可能变动（`frp-end.com:20075` 为自签证书，首次访问需信任；也可绑定 `nyat.app` 子域拿到受信证书）。电脑关机/断网时所有玩家都无法访问。
+- **穿透流量**：静态资源已 gzip + 长期缓存（首次加载约 40~50KB，之后刷新几乎为 0）；平时只有小体积 `/api/sync` 轮询（空闲 20 秒 1 次，正常只有 1 个请求+约 40~300 字节响应；视野内有改动时才传像素快照）。若 SakuraFrp 流量吃紧，可把 `web/app.js` 的 `POLL_ACTIVE_MS / POLL_IDLE_MS` 调大，或保持 `ACTIVITY_REPORT_SECONDS = 60` 不要再调小。
 - **活动指标的可信度**：在线时长、探索区域由服务端根据上报的在线秒数/视野中心统计；观察像素数、调色盘颜色位图由客户端上报（服务端只做上限与 OR/max 合并），理论上可被改包伪造——由于奖励额度不大且注册无门槛，属于可接受的取舍；若要更严格可改为完全由服务端行为推导或加验证码。
 - **随机日常按账号+日期确定性抽取**，不是真正加密随机；同一账号同一天刷新页面结果不变，跨天自动换题。
 - **旧临时账号**：删除临时登录后无法再访问，其昵称仍占用、像素仍显示；如需清理需手工处理数据库。
 - 每日任务依赖服务器时间（北京时间 0 点切换），跨时区玩家看到的也是同一个重置时间；任务统计从上线后开始累计，之前的历史落笔不回溯计入成就。
 - 账号**忘记密码无法重置**（没有邮箱/手机号），也还没有修改密码、注销账号功能。
-- 目前是 4 秒轮询同步（非 WebSocket 实时推送）；尚无举报/管理员、画布导出图片等功能。
+- 目前是自适应轮询同步（活跃 6 秒 / 空闲 20 秒，非 WebSocket 实时推送）；尚无举报/管理员、画布导出图片等功能。

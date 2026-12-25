@@ -112,7 +112,11 @@ try {
     ok('meta 200', status === 200);
     ok('CORS enabled', headers.get('access-control-allow-origin') === '*');
     ok('world is 1e8 x 1e8', data.worldSize === 100000000 && data.chunksPerAxis === 100000000 / data.chunkSize);
-    ok('16 colors', Array.isArray(data.colors) && data.colors.length === 16);
+    ok(
+      '32 colors (16 pure + 16 light)',
+      Array.isArray(data.colors) && data.colors.length === 32 && data.colors.every((c) => c && c.name && /^#[0-9A-Fa-f]{6}$/.test(c.hex)),
+      data.colors && data.colors.length
+    );
     ok('economy defaults', data.startPoints === 20 && data.paintCost === 1 && data.shieldCost === 1 && data.pointCap === 50000, data.pointCap);
     ok('temp login config removed', data.tempTtlMs === undefined && data.guestTtlMs === undefined);
     const items = Object.fromEntries((data.shopItems || []).map((it) => [it.id, it]));
@@ -237,8 +241,8 @@ try {
     ok('x = 1e8 rejected', outOfRange.status === 400 && outOfRange.data.error.code === 'INVALID_COORDS', outOfRange.data);
     const negative = await call('POST', '/api/paint', { token: tokenA, body: { x: -1, y: 0, color: 5 } });
     ok('negative coord rejected', negative.status === 400 && negative.data.error.code === 'INVALID_COORDS', negative.data);
-    const badColor = await call('POST', '/api/paint', { token: tokenA, body: { x: X, y: Y, color: 16 } });
-    ok('color 16 rejected', badColor.status === 400 && badColor.data.error.code === 'INVALID_COLOR', badColor.data);
+    const badColor = await call('POST', '/api/paint', { token: tokenA, body: { x: X, y: Y, color: 32 } });
+    ok('color 32 rejected', badColor.status === 400 && badColor.data.error.code === 'INVALID_COLOR', badColor.data);
     const frac = await call('POST', '/api/paint', { token: tokenA, body: { x: 1.5, y: 0, color: 5 } });
     ok('fractional coord rejected', frac.status === 400 && frac.data.error.code === 'INVALID_COORDS', frac.data);
   }
@@ -527,10 +531,10 @@ try {
     for (let i = 0; i < 13; i++) {
       await call('POST', '/api/activity', { token: tk, body: { online: 0, cx: 50000000 + (10 + i) * 1000, cy: 50000000 } });
     }
-    const actBig = await call('POST', '/api/activity', { token: tk, body: { online: 0, cx: 50005000, cy: 50000000, inspected: 80, paletteMask: 0xffff } });
+    const actBig = await call('POST', '/api/activity', { token: tk, body: { online: 0, cx: 50005000, cy: 50000000, inspected: 80, paletteMask: 0xffffffff } });
     ok(
-      'activity totals: online 680s, 15 regions, 80 inspected, 16 palette colors',
-      actBig.status === 200 && actBig.data.daily.online === 680 && actBig.data.daily.regions === 15 && actBig.data.daily.inspected === 80 && actBig.data.daily.palette === 16,
+      'activity totals: online 680s, 15 regions, 80 inspected, 32 palette colors',
+      actBig.status === 200 && actBig.data.daily.online === 680 && actBig.data.daily.regions === 15 && actBig.data.daily.inspected === 80 && actBig.data.daily.palette === 32,
       actBig.data
     );
 
@@ -654,7 +658,7 @@ try {
     const tDay = regDay.data.token;
     const idDay = regDay.data.user.id;
     await call('POST', '/api/tasks/claim', { token: tDay, body: { id: 'daily_checkin' } });
-    await call('POST', '/api/activity', { token: tDay, body: { online: 60, cx: 1000, cy: 1000, inspected: 80, paletteMask: 0xffff } });
+    await call('POST', '/api/activity', { token: tDay, body: { online: 60, cx: 1000, cy: 1000, inspected: 80, paletteMask: 0xffffffff } });
     withDb((db) => {
       db.prepare("UPDATE task_claims SET day = '2000-01-01' WHERE user_id = ?").run(idDay);
       db.prepare("UPDATE user_daily SET day = '2000-01-01' WHERE user_id = ?").run(idDay);
@@ -1178,6 +1182,35 @@ try {
       traversal.status === 404 ||
       (traversal.status === 200 && traversalText.includes('PIXEL WORLD') && !/createServer|node:sqlite|DatabaseSync/.test(traversalText));
     ok('blocks path traversal', traversalSafe, traversal.status);
+    // gzip 压缩、ETag/304、版本化资源长期缓存：避免每次刷新重复下载几百 KB 静态资源 / 接口响应
+    const gzApp = await fetch(base + '/app.js?v=smoke', { headers: { 'Accept-Encoding': 'gzip' } });
+    const gzAppText = await gzApp.text();
+    const etag = gzApp.headers.get('etag');
+    ok(
+      'versioned app.js is gzipped, immutable-cached and carries an ETag',
+      gzApp.status === 200 &&
+        gzApp.headers.get('content-encoding') === 'gzip' &&
+        /immutable/.test(gzApp.headers.get('cache-control') || '') &&
+        !!etag &&
+        gzAppText.length > 10000 &&
+        gzApp.headers.get('vary') === 'Accept-Encoding',
+      { status: gzApp.status, enc: gzApp.headers.get('content-encoding'), cc: gzApp.headers.get('cache-control'), etag }
+    );
+    const notMod = etag
+      ? await fetch(base + '/app.js?v=smoke', { headers: { 'Accept-Encoding': 'gzip', 'If-None-Match': etag } })
+      : null;
+    ok('matching ETag returns 304 without body', !!notMod && notMod.status === 304 && (await notMod.text()) === '', notMod && notMod.status);
+    const gzMeta = await fetch(base + '/api/meta', { headers: { 'Accept-Encoding': 'gzip' } });
+    const gzMetaJson = await gzMeta.json();
+    ok(
+      'large JSON API response is gzipped',
+      gzMeta.status === 200 && gzMeta.headers.get('content-encoding') === 'gzip' && gzMetaJson.colors.length === 32,
+      { enc: gzMeta.headers.get('content-encoding'), colors: gzMetaJson.colors && gzMetaJson.colors.length }
+    );
+    // 前端：最大缩小到 0.2 倍 + 轮询放慢到 6s/20s
+    const jsNow = await fetch(base + '/app.js');
+    const jsNowText = await jsNow.text();
+    ok('frontend zoom-out limit is 0.2x and polling is throttled', /MIN_ZOOM = 0\.2\b/.test(jsNowText) && jsNowText.includes('POLL_IDLE_MS = 20000'), true);
     const notFound = await call('GET', '/api/does-not-exist');
     ok('unknown API -> 404 JSON', notFound.status === 404 && notFound.data.error.code === 'NOT_FOUND', notFound.data);
   }

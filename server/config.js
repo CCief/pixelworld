@@ -7,24 +7,44 @@
 const WORLD_SIZE = 100_000_000; // 画布 100,000,000 × 100,000,000，坐标 0 ~ 99,999,999
 const CHUNK_SIZE = 64; // 每 64×64 像素一个区块；一亿正好能被 64 整除
 
-// 16 种颜色
+// 32 种颜色：0~15 为纯色，16~31 为对应的淡色（同一行/同一 index +16）
+// 注意：index 是对外协议的一部分（像素颜色、调色盘 bitmask），顺序不要随意调整；
+// 旧库里 16 色时代的像素颜色会在 db.js 的 migratePalette32 里按映射表升级。
 const COLORS = [
+  // ---- 纯色 0~15（高饱和的纯正颜色） ----
   { name: '白', hex: '#FFFFFF' },
-  { name: '浅灰', hex: '#D4D4D4' },
-  { name: '中灰', hex: '#808080' },
-  { name: '深灰', hex: '#333333' },
   { name: '黑', hex: '#000000' },
-  { name: '红', hex: '#E63946' },
-  { name: '橙', hex: '#F3722C' },
-  { name: '黄', hex: '#FFD166' },
-  { name: '草绿', hex: '#7CB518' },
-  { name: '青绿', hex: '#2A9D8F' },
-  { name: '天蓝', hex: '#4CC9F0' },
-  { name: '蓝', hex: '#3A86FF' },
-  { name: '紫', hex: '#8338EC' },
-  { name: '粉', hex: '#FF66C4' },
-  { name: '棕', hex: '#8D5524' },
-  { name: '米', hex: '#F2E8CF' },
+  { name: '灰', hex: '#808080' },
+  { name: '棕', hex: '#8B4513' },
+  { name: '红', hex: '#FF0000' },
+  { name: '橙', hex: '#FF8000' },
+  { name: '黄', hex: '#FFE600' },
+  { name: '黄绿', hex: '#8CFF00' },
+  { name: '绿', hex: '#00C800' },
+  { name: '青绿', hex: '#00C8B4' },
+  { name: '天蓝', hex: '#00C8FF' },
+  { name: '蓝', hex: '#0055FF' },
+  { name: '靛蓝', hex: '#4B00FF' },
+  { name: '紫', hex: '#A000FF' },
+  { name: '粉', hex: '#FF2EC4' },
+  { name: '玫红', hex: '#FF0055' },
+  // ---- 淡色 16~31（比纯色浅一档，但保留明显饱和度，避免淡到看不清） ----
+  { name: '象牙白', hex: '#FFE8A3' },
+  { name: '炭灰', hex: '#5B6675' },
+  { name: '浅灰', hex: '#C0C6CF' },
+  { name: '浅棕', hex: '#C08A5A' },
+  { name: '淡红', hex: '#FF7A85' },
+  { name: '淡橙', hex: '#FFA94D' },
+  { name: '淡黄', hex: '#FFF27A' },
+  { name: '淡黄绿', hex: '#C0FF66' },
+  { name: '淡绿', hex: '#66E866' },
+  { name: '淡青绿', hex: '#66E8DC' },
+  { name: '淡天蓝', hex: '#66E3FF' },
+  { name: '淡蓝', hex: '#6699FF' },
+  { name: '淡靛蓝', hex: '#8C66FF' },
+  { name: '淡紫', hex: '#C666FF' },
+  { name: '淡粉', hex: '#FF73DB' },
+  { name: '淡玫红', hex: '#FF6699' },
 ];
 
 // 连续签到递增奖励：第 1 天 +30，之后每天 +10，最高 +100
@@ -77,7 +97,7 @@ const ACHIEVEMENTS = [
   { id: 'once_regions_50', metric: 'regions_total', target: 50, reward: 150, title: '漫游者', desc: '探索 50 个新区域' },
   { id: 'once_regions_200', metric: 'regions_total', target: 200, reward: 400, title: '像素探险家', desc: '探索 200 个新区域' },
   { id: 'once_palette_8', metric: 'palette_total', target: 8, reward: 60, title: '色彩收集者', desc: '在调色盘切换过 8 种颜色' },
-  { id: 'once_palette_16', metric: 'palette_total', target: 16, reward: 200, title: '全色调色盘', desc: '在调色盘切换过全部 16 种颜色' },
+  { id: 'once_palette_16', metric: 'palette_total', target: 16, reward: 200, title: '全色调色盘', desc: '在调色盘切换过 16 种颜色' },
   { id: 'once_claims_10', metric: 'claims_total', target: 10, reward: 50, title: '收获满满', desc: '累计领取 10 次任务奖励' },
   { id: 'once_claims_100', metric: 'claims_total', target: 100, reward: 300, title: '奖励猎人', desc: '累计领取 100 次任务奖励' },
 ];
@@ -189,9 +209,9 @@ module.exports = {
   PAINT_COST: 1, // 绘制 / 改色 / 冲击护盾，每次消耗 1 积分
   SHIELD_COST: 1, // 给已有像素增加 1 层护盾消耗 1 积分
 
-  // 查询限制（保护 D1 免费额度：单次同步只允许很小的读取量）
-  MAX_CHUNK_META: 1024, // 一次 meta 查询最多返回的非空区块数（= MAX_META_SPAN_CHUNKS²）
+  // 查询限制（单次同步只允许有限的读取量与返回量，控制流量）
+  MAX_CHUNK_META: 4096, // 一次 meta 查询最多返回的非空区块数（稀疏画布实际远小于此值）
   MAX_CHUNK_KEYS: 64, // 一次区块数据请求最多包含的区块数
   SECTOR_CHUNKS: 16, // 16×16 个区块（1024×1024 像素）组成一个扇区，用于判断视野内是否有变化
-  MAX_META_SPAN_CHUNKS: 32, // 单次同步最多覆盖的区块跨度；超出时服务器只取视野中心这一块（truncated）
+  MAX_META_SPAN_CHUNKS: 320, // 单次同步最多覆盖的区块跨度（0.2× 缩放 + 4K 屏也放得下；超出取视野中心，truncated）
 };

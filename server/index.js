@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const crypto = require('node:crypto');
+const zlib = require('node:zlib');
 
 const G = require('./config');
 const { HttpError } = require('./errors');
@@ -32,14 +33,26 @@ const CORS_HEADERS = {
   'Access-Control-Max-Age': '86400',
 };
 
+// 够大的响应才启用 gzip（省穿透流量）；太小的响应压缩没意义
+const GZIP_MIN_BYTES = 1024;
+
+function acceptsGzip(req) {
+  return /\bgzip\b/i.test(String((req && req.headers && req.headers['accept-encoding']) || ''));
+}
+
 function sendJson(res, status, data) {
-  const body = Buffer.from(JSON.stringify(data));
-  res.writeHead(status, {
+  const raw = Buffer.from(JSON.stringify(data));
+  const compress = raw.length >= GZIP_MIN_BYTES && acceptsGzip(res.req);
+  const body = compress ? zlib.gzipSync(raw, { level: 6 }) : raw;
+  const headers = {
     ...CORS_HEADERS,
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': body.length,
     'Cache-Control': 'no-store',
-  });
+    Vary: 'Accept-Encoding',
+  };
+  if (compress) headers['Content-Encoding'] = 'gzip';
+  res.writeHead(status, headers);
   res.end(body);
 }
 
@@ -480,6 +493,19 @@ const MIME = {
   '.map': 'application/json; charset=utf-8',
 };
 
+// 静态文件 gzip 缓存：文件没改就复用压缩结果
+const gzipStaticCache = new Map(); // filePath -> { mtimeMs, size, buf }
+const COMPRESSIBLE_EXT = new Set(['.html', '.htm', '.css', '.js', '.mjs', '.json', '.svg', '.txt', '.map']);
+
+function gzipBufferFor(filePath, stat) {
+  const hit = gzipStaticCache.get(filePath);
+  if (hit && hit.mtimeMs === stat.mtimeMs && hit.size === stat.size) return hit.buf;
+  const buf = zlib.gzipSync(fs.readFileSync(filePath), { level: 6 });
+  if (gzipStaticCache.size > 64) gzipStaticCache.clear();
+  gzipStaticCache.set(filePath, { mtimeMs: stat.mtimeMs, size: stat.size, buf });
+  return buf;
+}
+
 function serveStatic(req, res, pathname) {
   const rel = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
   let filePath = path.resolve(WEB_DIR, rel);
@@ -501,14 +527,54 @@ function serveStatic(req, res, pathname) {
       return sendText(res, 404, 'Not Found');
     }
   }
-  const type = MIME[path.extname(filePath).toLowerCase()] || 'application/octet-stream';
-  res.writeHead(200, {
+  const ext = path.extname(filePath).toLowerCase();
+  const type = MIME[ext] || 'application/octet-stream';
+  // 带 ?v=xxx 的静态资源换了 URL 才换内容：让浏览器长期缓存（刷新页面、重开标签都不再下载）
+  // index.html 不缓存，确保能拿到新的资源版本号
+  const versioned = /[?&]v=/.test(req.url || '') && path.basename(filePath) !== 'index.html';
+  const cacheControl = versioned ? 'public, max-age=31536000, immutable' : 'no-cache';
+  const etag = 'W/"' + stat.size.toString(16) + '-' + Math.floor(stat.mtimeMs).toString(16) + '"';
+
+  // 条件请求：本地缓存还有效时只回 304（几百字节响应头，不传正文）
+  const inm = req.headers['if-none-match'];
+  if (inm && String(inm).split(',').some((t) => t.trim() === etag || t.trim() === '*')) {
+    res.writeHead(304, {
+      'Cache-Control': cacheControl,
+      ETag: etag,
+      Vary: 'Accept-Encoding',
+    });
+    res.end();
+    return;
+  }
+
+  const headOnly = req.method === 'HEAD';
+  const canGzip = COMPRESSIBLE_EXT.has(ext) && stat.size >= GZIP_MIN_BYTES && acceptsGzip(req);
+  const headers = {
     'Content-Type': type,
-    'Content-Length': stat.size,
-    'Cache-Control': 'no-cache',
+    'Cache-Control': cacheControl,
+    ETag: etag,
     'X-Content-Type-Options': 'nosniff',
-  });
-  if (req.method === 'HEAD') {
+    Vary: 'Accept-Encoding',
+  };
+
+  if (canGzip) {
+    let body;
+    try {
+      body = gzipBufferFor(filePath, stat);
+    } catch {
+      return sendText(res, 404, 'Not Found');
+    }
+    res.writeHead(200, {
+      ...headers,
+      'Content-Encoding': 'gzip',
+      'Content-Length': body.length,
+    });
+    res.end(headOnly ? undefined : body);
+    return;
+  }
+
+  res.writeHead(200, { ...headers, 'Content-Length': stat.size });
+  if (headOnly) {
     res.end();
     return;
   }

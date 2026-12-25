@@ -101,15 +101,18 @@
   const API_BASE = resolveApiBase();
 
   const DEFAULT_ZOOM = 8;
-  const MIN_ZOOM = 0.02;
+  // 最多缩小到 0.2 倍（1 个像素 = 0.2 CSS 像素）；再小也看不清像素了
+  const MIN_ZOOM = 0.2;
   const MAX_ZOOM = 64;
-  // 轮询节奏：视野内刚有变化（或自己刚操作）时快一点，平静下来就放慢（省后端函数调用次数）
-  const POLL_ACTIVE_MS = 5000;
-  const POLL_IDLE_MS = 15000;
-  const POLL_ACTIVE_WINDOW_MS = 40000;
+  // 轮询节奏：视野内刚有变化（或自己刚操作）时稍快，平静下来就放慢（省请求、省流量）
+  const POLL_ACTIVE_MS = 6000;
+  const POLL_IDLE_MS = 20000;
+  const POLL_ACTIVE_WINDOW_MS = 30000;
   const CACHE_LIMIT = 2500;
-  // 视野最多横跨 16×16 个区块（1024×1024 像素）：避免一次同步覆盖太多区块。
-  const MAX_VIEW_SPAN_CHUNKS = 16;
+  // 一次同步没拉完（more:true）时，隔一会儿再拉下一批，避免短时间连发大量请求
+  const MORE_FOLLOWUP_MS = 350;
+  // 自动刷新任务进度（角标）的最小间隔：鼠标扫过像素 / 在线累计时不再频繁请求 /api/tasks
+  const TASKS_AUTO_MIN_MS = 15000;
 
   const FALLBACK_META = {
     startPoints: 20,
@@ -198,6 +201,7 @@
   let claimingTask = null;
   let tasksLoading = false;
   let tasksRefreshTimer = null;
+  let lastTasksAt = 0; // 上次成功拉取任务列表的时间（用于自动刷新节流）
   let drag = null;
   let drawScheduled = false;
 
@@ -482,14 +486,9 @@
     if (el) el.textContent = formatZoom(state.view.zoom);
   }
 
-  // 最小缩放：让视野最多横跨 MAX_VIEW_SPAN_CHUNKS 个区块（含可见世界坐标 ±1 区块的边距）
+  // 最大缩小到 MIN_ZOOM（0.2×）；请求范围由服务器 MAX_META_SPAN_CHUNKS 兜底收敛
   function minZoomForViewport() {
-    const chunk = CHUNK || 64;
-    const spanPx = MAX_VIEW_SPAN_CHUNKS * chunk;
-    const W = state.cssW || 1;
-    const H = state.cssH || 1;
-    const need = Math.max((W + 2 * chunk) / spanPx, (H + 2 * chunk) / spanPx);
-    return clamp(Math.max(MIN_ZOOM, need), MIN_ZOOM, MAX_ZOOM);
+    return MIN_ZOOM;
   }
 
   function zoomAt(sx, sy, nextZoom) {
@@ -1002,9 +1001,15 @@
     try {
       const bbox = visibleWorldBBox();
       const viewKey = chunkBoxKeyOf(bbox);
+      // 只上报「当前视野内」已缓存的区块版本：不把视野外的 key 塞进请求体，
+      // 来回平移后已缓存的区块也不必重复下载
+      const vcx1 = Math.floor(bbox.x1 / CHUNK);
+      const vcx2 = Math.floor(bbox.x2 / CHUNK);
+      const vcy1 = Math.floor(bbox.y1 / CHUNK);
+      const vcy2 = Math.floor(bbox.y2 / CHUNK);
       const have = {};
       for (const [key, ch] of chunkCache) {
-        if (chunkMeta.has(key)) have[key] = ch.rev;
+        if (ch.cx >= vcx1 && ch.cx <= vcx2 && ch.cy >= vcy1 && ch.cy <= vcy2) have[key] = ch.rev;
       }
       // 一次往返同时拿到视野内区块 meta 和缺失的像素数据。
       // 带上 rev / sig / view 后，如果这一格视野内没有新变化，服务器只回 { unchanged: true }，
@@ -1068,7 +1073,7 @@
       refreshInFlight = false;
       if (refreshAgain) {
         refreshAgain = false;
-        setTimeout(() => refreshView(), 40);
+        setTimeout(() => refreshView(), MORE_FOLLOWUP_MS);
       }
     }
   }
@@ -1381,7 +1386,10 @@
   // 免费活动上报（在线时长 / 探索新区域 / 观察像素 / 调色盘；全部不消耗积分）
   // =========================================================================
 
-  const ACTIVITY_REPORT_SECONDS = 30; // 每 30 秒上报一次在线（服务端每次最多累加 60 秒）
+  const ACTIVITY_REPORT_SECONDS = 60; // 每 60 秒上报一次在线（服务端每次最多累加 60 秒）
+  // 同一账号两次活动上报的最小间隔：鼠标扫过新像素 / 跨区域时不再频繁上报
+  const ACTIVITY_MIN_GAP_MS = 20000;
+  const ACTIVITY_REGION_GAP_MS = 5000;
   const activity = {
     day: '',
     lastTickAt: 0,
@@ -1416,7 +1424,7 @@
     return Math.floor(state.view.cx / size) + ',' + Math.floor(state.view.cy / size);
   }
 
-  function popcount16(mask) {
+  function popcount32(mask) {
     let n = 0;
     let m = mask >>> 0;
     while (m) {
@@ -1428,7 +1436,7 @@
 
   function activityDirty() {
     if (activity.inspected.size > activity.sentInspected && activity.inspected.size >= 1) return true;
-    if (popcount16(activity.paletteMask) > activity.sentPalette) return true;
+    if (popcount32(activity.paletteMask) > activity.sentPalette) return true;
     return false;
   }
 
@@ -1440,10 +1448,14 @@
     const seconds = Math.floor(activity.pendingSeconds);
     const region = myRegionKey();
     const insp = Math.min(activity.inspected.size, 100000);
-    const paletteCount = popcount16(activity.paletteMask);
-    const regionChanged = state.loadedOnce && activity.sentRegion !== '' && region !== activity.sentRegion;
+    const paletteCount = popcount32(activity.paletteMask);
+    const regionChanged =
+      state.loadedOnce &&
+      activity.sentRegion !== '' &&
+      region !== activity.sentRegion &&
+      now - activity.lastSentAt >= ACTIVITY_REGION_GAP_MS;
     const timeDue = seconds >= ACTIVITY_REPORT_SECONDS;
-    const dirtyDue = activityDirty() && now - activity.lastSentAt >= 4000;
+    const dirtyDue = activityDirty() && now - activity.lastSentAt >= ACTIVITY_MIN_GAP_MS;
     const hasSomething =
       seconds > 0 || insp > activity.sentInspected || paletteCount > activity.sentPalette || region !== activity.sentRegion;
     if (!force && !timeDue && !regionChanged && !dirtyDue) return;
@@ -1487,8 +1499,12 @@
     activity.pendingSeconds = Math.min(60, activity.pendingSeconds + dt);
     const region = myRegionKey();
     const timeDue = activity.pendingSeconds >= ACTIVITY_REPORT_SECONDS;
-    const regionChanged = state.loadedOnce && activity.sentRegion !== '' && region !== activity.sentRegion;
-    const dirtyDue = activityDirty() && now - activity.lastSentAt >= 4000;
+    const regionChanged =
+      state.loadedOnce &&
+      activity.sentRegion !== '' &&
+      region !== activity.sentRegion &&
+      now - activity.lastSentAt >= ACTIVITY_REGION_GAP_MS;
+    const dirtyDue = activityDirty() && now - activity.lastSentAt >= ACTIVITY_MIN_GAP_MS;
     if (timeDue || regionChanged || dirtyDue) reportActivity();
   }
 
@@ -1532,6 +1548,7 @@
       const res = await api('/api/tasks');
       if (state.token !== tokenUsed) return;
       applyTasks(res);
+      lastTasksAt = Date.now();
     } catch (err) {
       if (state.token !== tokenUsed) return;
       if (err && err.status === 401) handleSessionLost(err);
@@ -1540,12 +1557,15 @@
     }
   }
 
+  // 自动刷新任务列表（活动上报 / 操作后调用）：两次之间至少间隔 TASKS_AUTO_MIN_MS，
+  // 避免鼠标扫过像素时「每分钟几十次 /api/tasks」；打开任务栏时仍直接拉最新
   function scheduleTasksRefresh(delay = 900) {
     if (!state.token) return;
+    const wait = Math.max(delay, TASKS_AUTO_MIN_MS - (Date.now() - lastTasksAt));
     clearTimeout(tasksRefreshTimer);
     tasksRefreshTimer = setTimeout(() => {
       refreshTasks();
-    }, delay);
+    }, Math.max(0, wait));
   }
 
   function formatDuration(sec) {
@@ -2258,7 +2278,7 @@
       `占领：覆盖别人<b>没有保护</b>的像素后，这个像素就归你了。`,
       `护盾：给自己已有的像素加护盾，<b>${m.shieldCost} 积分 = 1 层</b>，可以无限叠加；给自己的像素改色时，护盾和屏障会保留。`,
       `阻挡：别人修改带保护/护盾的像素时，会消耗对方 ${m.paintCost} 积分，并优先消耗 1 次区域/全体保护，其次 1 次屏障防护，最后 1 层护盾，颜色不会改变；耗尽后才能被覆盖。被覆盖后原护盾、屏障清零（区域/全体保护按次数继续生效）。`,
-      `画布大小：<b>${formatInt(m.worldSize)} × ${formatInt(m.worldSize)}</b>，坐标 0 ~ ${formatInt(m.worldSize - 1)}，共 16 种颜色。`,
+      `画布大小：<b>${formatInt(m.worldSize)} × ${formatInt(m.worldSize)}</b>，坐标 0 ~ ${formatInt(m.worldSize - 1)}，共 32 种颜色（16 种纯色 + 16 种淡色）。`,
     ];
     list.innerHTML = items.map((t) => '<li>' + t + '</li>').join('');
   }
@@ -2348,8 +2368,9 @@
       b.type = 'button';
       b.className = 'swatch' + (i === state.selectedColor ? ' selected' : '');
       b.style.background = c.hex;
-      b.title = `${c.name} ${c.hex}`;
-      b.setAttribute('aria-label', `颜色：${c.name} ${c.hex}`);
+      const group = i < 16 ? '纯色' : '淡色';
+      b.title = `${group} · ${c.name} ${c.hex}`;
+      b.setAttribute('aria-label', `${group}：${c.name} ${c.hex}`);
       b.addEventListener('click', () => {
         state.selectedColor = i;
         if (state.me) activity.paletteMask = (activity.paletteMask | (1 << i)) >>> 0;
@@ -3466,7 +3487,7 @@
         state.view.cy = clamp(drag.startCy - dy / zoom, 0, WORLD);
         updateHover();
         requestDraw();
-        scheduleRefresh(160);
+        scheduleRefresh(300);
         return;
       }
     }
@@ -3745,7 +3766,10 @@
         toast('登录已失效，请重新登录', 'warn', 2600);
       } else if (res.user) {
         applyUser(res.user);
-        if (res.tasks) state.tasks = res.tasks;
+        if (res.tasks) {
+          state.tasks = res.tasks;
+          lastTasksAt = Date.now();
+        }
       }
       applySyncPayload(res);
       state.lastChangeAt = performance.now();
@@ -3756,7 +3780,7 @@
       if (res.more) {
         state.viewSig = null;
         state.sigView = '';
-        setTimeout(() => refreshView(), 80);
+        setTimeout(() => refreshView(), MORE_FOLLOWUP_MS);
       } else if (typeof res.sig === 'number') {
         state.viewSig = res.sig;
         state.sigView = chunkBoxKeyOf(bbox);
@@ -3793,7 +3817,7 @@
       scheduleRefresh(0);
       if (state.token) {
         refreshMe();
-        refreshTasks();
+        scheduleTasksRefresh(0);
       }
     });
   }
