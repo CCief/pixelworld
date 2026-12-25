@@ -128,6 +128,7 @@
     maxBrushSize: 16,
     eraseReward: 0.05,
     protect: { id: 'protect_pool', name: '区域保护', hours: 5, minN: 1, maxN: 100000000, divisor: 676767, baseRate: 1, rateSlope: 0.5, minRate: 0.5 },
+    eternalUsers: [],
   };
 
   // 由 /api/meta 填充
@@ -729,9 +730,19 @@
     return best;
   }
 
-  /** 像素是否受保护；返回原因（barrier / shield / protection）或 null */
+  /** 永久保护像素：属于永久保护名单里的账号（永远不能被其他玩家修改/擦除；本人照常可改可擦） */
+  function isEternalPixel(p) {
+    if (!p) return false;
+    const list = (state.meta && state.meta.eternalUsers) || [];
+    if (!list.length) return false;
+    const name = String(p.ownerName || '').toLowerCase();
+    return list.some((n) => String(n).toLowerCase() === name);
+  }
+
+  /** 像素是否受保护；返回原因（eternal / barrier / shield / protection）或 null */
   function pixelProtectedReason(p, x, y, now = Date.now()) {
     if (!p) return null;
+    if (isEternalPixel(p)) return 'eternal';
     if (barrierActive(p, now)) return 'barrier';
     if (p.shields > 0) return 'shield';
     if (protectionCover(x, y, p.ownerId)) return 'protection';
@@ -2602,23 +2613,32 @@
     let skipped = 0;
     let blocked = 0;
     let protectionBlocked = 0;
+    let eternalBlocked = 0;
     for (const [x, y] of cells) {
       const p = getPixelAt(x, y);
       if (p && p.color === color) {
         skipped += 1;
         continue;
       }
-      need += 1;
       if (p && p.ownerId !== meId) {
         const reason = pixelProtectedReason(p, x, y);
+        if (reason === 'eternal') {
+          // 永久保护：跳过且不扣分、无效果
+          blocked += 1;
+          eternalBlocked += 1;
+          continue;
+        }
         if (reason) {
+          need += 1;
           blocked += 1;
           if (reason === 'protection') protectionBlocked += 1;
+          continue;
         }
       }
+      need += 1;
     }
     const m = state.meta || FALLBACK_META;
-    return { need, skipped, blocked, protectionBlocked, cost: need * (m.paintCost || 1) };
+    return { need, skipped, blocked, protectionBlocked, eternalBlocked, cost: need * (m.paintCost || 1) };
   }
 
   function analyzeEraseCells(cells) {
@@ -2688,9 +2708,17 @@
       }
       const an = analyzePaintCells(plan.cells, state.selectedColor);
       if (an.need === 0) {
+        if (an.eternalBlocked) {
+          return `预览：${formatInt(an.eternalBlocked)} 格受永久保护无法修改${an.skipped ? ` · ${formatInt(an.skipped)} 格同色` : ''}（Esc / 右键取消）`;
+        }
         return `预览：${formatInt(plan.cells.length)} 格都已是目标颜色，点击也不扣分（Esc / 右键取消）`;
       }
-      return `${info.name}预览：${formatInt(plan.cells.length)} 格 · 消耗 ${formatNum(an.cost)} 积分${an.skipped ? `（跳过 ${formatInt(an.skipped)} 格同色）` : ''}${an.blocked ? ` · ${formatInt(an.blocked)} 格会被护盾/屏障/保护挡下` : ''} · 再次点击绘制`;
+      const blockNote = an.eternalBlocked
+        ? ` · ${formatInt(an.eternalBlocked)} 格永久保护（跳过）` + (an.blocked > an.eternalBlocked ? ` · ${formatInt(an.blocked - an.eternalBlocked)} 格会被护盾/屏障/保护挡下` : '')
+        : an.blocked
+          ? ` · ${formatInt(an.blocked)} 格会被护盾/屏障/保护挡下`
+          : '';
+      return `${info.name}预览：${formatInt(plan.cells.length)} 格 · 消耗 ${formatNum(an.cost)} 积分${an.skipped ? `（跳过 ${formatInt(an.skipped)} 格同色）` : ''}${blockNote} · 再次点击绘制`;
     }
 
     if (tool === 'protect') {
@@ -2808,7 +2836,10 @@
       }
       if (protectEl) {
         const cover = protectionCover(hv.x, hv.y, p.ownerId);
-        if (cover) {
+        if (isEternalPixel(p)) {
+          protectEl.textContent = '永久保护 · 无法被他人修改或擦除';
+          protectEl.classList.remove('hidden');
+        } else if (cover) {
           const mins = Math.max(1, Math.ceil((cover.expiresAt - Date.now()) / 60000));
           protectEl.textContent = `${cover.scope === 'all' ? '全体保护' : '区域保护'} 剩 ${formatInt(cover.nLeft)} 次 · ${mins} 分`;
           protectEl.classList.remove('hidden');
@@ -3088,6 +3119,7 @@
         optimistic = { x: cx, y: cy, color, shields: 0, barrier: 0, barrierExpires: 0, ownerId: me.id, ownerName: me.username };
       } else if (p.ownerId !== me.id) {
         const reason = pixelProtectedReason(p, cx, cy);
+        if (reason === 'eternal') continue; // 别人的永久保护像素：跳过、不扣分
         if (reason === 'protection') {
           optimistic = { ...p };
         } else if (reason === 'barrier') {
@@ -3105,7 +3137,11 @@
       cost += 1;
     }
     if (!changes.length) {
-      toast('这些像素都已经是该颜色了（未扣积分）', 'info', 2000);
+      const blockedPlan = plan.cells.some(([x, y]) => {
+        const q = getPixelAt(x, y);
+        return q && q.ownerId !== me.id && isEternalPixel(q);
+      });
+      toast(blockedPlan ? '这些像素受永久保护，无法修改' : '这些像素都已经是该颜色了（未扣积分）', 'info', 2000);
       return;
     }
     const totalCost = round2(cost * paintCost);
@@ -3155,7 +3191,7 @@
       } catch (err) {
         applyLocalCells(prevs.map((it) => ({ x: it.x, y: it.y, pixel: it.pixel })));
         pendingCost = Math.max(0, round2(pendingCost - totalCost));
-        state.points = Math.min(state.pointCap, round2(state.points + totalCost));
+        if (!state.pointsLocked) state.points = Math.min(state.pointCap, round2(state.points + totalCost));
         updatePointsUI();
         updateInspector();
         requestDraw();
@@ -3242,6 +3278,10 @@
     }
     const cost = state.meta ? state.meta.paintCost : 1;
     if (local && local.ownerId !== state.me.id) {
+      if (isEternalPixel(local)) {
+        toast('这个像素受永久保护，无法修改', 'info', 1800);
+        return;
+      }
       const cover = protectionCover(x, y, local.ownerId);
       if (cover) {
         const kind = cover.scope === 'all' ? '全体保护' : '区域保护';
@@ -3314,7 +3354,9 @@
           toast((res.tookOver ? '已覆盖并占领该像素' : '已改色') + chargedNote, 'success', 1400);
         } else if (res.type === 'blocked') {
           let msg;
-          if (res.blockedBy === 'protection') {
+          if (res.blockedBy === 'eternal') {
+            msg = '这个像素受永久保护，无法修改';
+          } else if (res.blockedBy === 'protection') {
             const left = res.protection ? res.protection.nLeft : null;
             msg = `保护挡下了这次修改${left !== null ? `，剩余 ${formatInt(left)} 次` : ''}${chargedNote}`;
           } else if (res.blockedBy === 'barrier') {

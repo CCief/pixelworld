@@ -184,6 +184,7 @@ function getMeta() {
     protect: { ...G.PROTECT },
     regionSize: G.REGION_SIZE,
     maxChunkKeys: G.MAX_CHUNK_KEYS,
+    eternalUsers: (G.PERMANENT_PROTECT_USERNAMES || []).slice(),
   };
 }
 
@@ -1059,13 +1060,42 @@ function protectionInfo(pr) {
  *  - 别人的无保护像素 → painted + tookOver（归你）
  *  - 自己的像素 → painted（护盾/屏障保留）
  */
-function paintTransition(existing, userId, color, now, protections) {
+/** 永久保护名单（昵称，忽略大小写）中的账号 id 集合：这些账号的像素别人永远改不了 */
+function loadEternalOwnerIds(db) {
+  const names = (G.PERMANENT_PROTECT_USERNAMES || []).map((n) => String(n).toLowerCase());
+  const out = new Set();
+  if (!names.length) return out;
+  const rows = db.prepare('SELECT id, username FROM users').all();
+  for (const row of rows) {
+    if (names.includes(String(row.username || '').toLowerCase())) out.add(Number(row.id));
+  }
+  return out;
+}
+
+/** 该像素是否受「永久保护」（只挡别人，主人自己不受限制） */
+function isEternalBlocked(existing, userId, eternalIds) {
+  return !!(existing && eternalIds && eternalIds.has(Number(existing.owner_id)) && Number(existing.owner_id) !== Number(userId));
+}
+
+function paintTransition(existing, userId, color, now, protections, eternalIds) {
   if (existing && existing.color === color) return null;
   const active = existing ? activeBarrier(existing, now) : 0;
   if (!existing) {
     return { type: 'placed', shields: 0, barrier: 0, barrierExpires: 0, tookOver: false, blockedBy: null, protection: null };
   }
   if (existing.owner_id !== userId) {
+    // 永久保护优先：直接挡下，不消耗任何保护次数，也不扣攻击者积分
+    if (isEternalBlocked(existing, userId, eternalIds)) {
+      return {
+        type: 'blocked',
+        shields: Number(existing.shields) || 0,
+        barrier: active,
+        barrierExpires: active ? Number(existing.barrier_expires) || 0 : 0,
+        tookOver: false,
+        blockedBy: 'eternal',
+        protection: null,
+      };
+    }
     const pr = pickProtection(protections, existing.x, existing.y, existing.owner_id, now);
     if (pr) {
       pr.n_left = Number(pr.n_left) - 1;
@@ -1146,7 +1176,23 @@ function paintPixel(db, userId, x, y, color) {
     const accrued = accruePoints(user, now);
     const existing = db.prepare('SELECT * FROM pixels WHERE x = ? AND y = ?').get(x, y);
     const protections = existing ? loadActiveProtections(db, now) : [];
-    const tr = paintTransition(existing, userId, color, now, protections);
+    const eternalIds = existing ? loadEternalOwnerIds(db) : null;
+    const tr = paintTransition(existing, userId, color, now, protections, eternalIds);
+
+    // 打别人的永久保护像素：直接挡下，不扣分、不改像素
+    if (tr && tr.blockedBy === 'eternal') {
+      if (accrued) savePoints(db, user);
+      return {
+        type: 'blocked',
+        blockedBy: 'eternal',
+        protection: null,
+        charged: 0,
+        tookOver: false,
+        pixel: fetchPixelDto(db, x, y),
+        chunkRev: currentChunkRev(db, x, y),
+        ...pointsState(user, now),
+      };
+    }
 
     if (!tr) {
       if (accrued) savePoints(db, user);
@@ -1377,14 +1423,22 @@ function paintShape(db, userId, shape, x1, y1, x2, y2, color, rawThickness) {
 
     const sel = db.prepare('SELECT * FROM pixels WHERE x = ? AND y = ?');
     const protections = loadActiveProtections(db, now);
+    const eternalIds = loadEternalOwnerIds(db);
     const ops = [];
     let blocked = 0;
+    let eternalBlocked = 0;
     let protectionHits = 0;
     let tookOver = 0;
     for (const [x, y] of cells) {
       const existing = sel.get(x, y);
-      const tr = paintTransition(existing, userId, color, now, protections);
+      const tr = paintTransition(existing, userId, color, now, protections, eternalIds);
       if (!tr) continue;
+      if (tr.blockedBy === 'eternal') {
+        // 别人的永久保护像素：跳过且不计费、不产生任何修改
+        blocked += 1;
+        eternalBlocked += 1;
+        continue;
+      }
       ops.push({ x, y, tr });
       if (tr.type === 'blocked') blocked += 1;
       if (tr.blockedBy === 'protection') protectionHits += 1;
@@ -1399,6 +1453,7 @@ function paintShape(db, userId, shape, x1, y1, x2, y2, color, rawThickness) {
       changed: 0,
       skipped,
       blocked: 0,
+      eternalBlocked: 0,
       protectionHits: 0,
       tookOver: 0,
       pixels: [],
@@ -1466,6 +1521,7 @@ function paintShape(db, userId, shape, x1, y1, x2, y2, color, rawThickness) {
       changed: ops.length,
       skipped,
       blocked,
+      eternalBlocked,
       protectionHits,
       tookOver,
       pixels,
@@ -1503,6 +1559,7 @@ function eraseShape(db, userId, input) {
     if (!user) throw new HttpError(401, 'UNAUTHORIZED', '请先登录');
     const accrued = accruePoints(user, now);
     const protections = loadActiveProtections(db, now);
+    const eternalIds = loadEternalOwnerIds(db);
     const sel = db.prepare('SELECT * FROM pixels WHERE x = ? AND y = ?');
     const del = db.prepare('DELETE FROM pixels WHERE x = ? AND y = ?');
     let rev = Number(db.prepare("SELECT v FROM kv WHERE k = 'rev'").get().v) || 0;
@@ -1519,9 +1576,11 @@ function eraseShape(db, userId, input) {
         continue;
       }
       // 保护只防别人：自己的像素即使有护盾 / 屏障 / 区域保护也能自己擦掉（不消耗保护次数）
+      // 别人的永久保护像素（站长账号）永远擦不掉
       const protectedBy =
         Number(existing.owner_id) !== userId &&
-        ((Number(existing.shields) || 0) > 0 ||
+        (eternalIds.has(Number(existing.owner_id)) ||
+          (Number(existing.shields) || 0) > 0 ||
           activeBarrier(existing, now) > 0 ||
           !!pickProtection(protections, x, y, existing.owner_id, now));
       if (protectedBy) {

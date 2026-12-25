@@ -1202,6 +1202,33 @@ try {
     ok('locked account draws a line and stays at 1', lockedLine.status === 200 && lockedLine.data.points === 1, lockedLine.data);
     const lockedErase = await call('POST', '/api/erase', { token: lockedToken, body: { shape: 'rect', x1: LX + 1, y1: LY, x2: LX + 3, y2: LY } });
     ok('locked account erases: no reward added, still 1 point', lockedErase.status === 200 && lockedErase.data.gained === 0 && lockedErase.data.points === 1, lockedErase.data);
+    // ---- 永久保护：CCief 的像素别人永远改不了、擦不掉（自己照常） ----
+    const bPtsBefore = await pointsNow(tokenB);
+    const atkEternal = await call('POST', '/api/paint', { token: tokenB, body: { x: LX, y: LY, color: 9 } });
+    ok(
+      'attacking permanent-protected pixel is blocked for free',
+      atkEternal.status === 200 && atkEternal.data.type === 'blocked' && atkEternal.data.blockedBy === 'eternal' && atkEternal.data.charged === 0 && atkEternal.data.pixel.ownerId === lockedId && atkEternal.data.pixel.color === 4 && atkEternal.data.pixel.shields === 1 && atkEternal.data.points === bPtsBefore && (await pointsNow(tokenB)) === bPtsBefore,
+      atkEternal.data
+    );
+    const eraEternal = await call('POST', '/api/erase', { token: tokenB, body: { shape: 'rect', x1: LX, y1: LY, x2: LX, y2: LY } });
+    ok('others cannot erase permanent-protected pixel', eraEternal.status === 200 && eraEternal.data.erased === 0 && eraEternal.data.blocked === 1, eraEternal.data);
+    // 面画笔跨过永久保护像素：跳过该格且不计费，只画其余格子
+    withDb((db) => db.prepare('UPDATE users SET points = 2000, last_regen = ? WHERE id = ?').run(Date.now(), idB));
+    await call('POST', '/api/shop/buy', { token: tokenB, body: { itemId: 'rect_brush' } });
+    const rectEternal = await call('POST', '/api/rect', { token: tokenB, body: { x1: LX, y1: LY, x2: LX, y2: LY + 1, color: 9 } });
+    ok(
+      'rect brush skips permanent-protected cell without charging it',
+      rectEternal.status === 200 && rectEternal.data.changed === 1 && rectEternal.data.blocked === 1 && rectEternal.data.eternalBlocked === 1 && rectEternal.data.charged === 1,
+      rectEternal.data
+    );
+    const afterRectA = await call('GET', `/api/chunks/data?keys=${Math.floor(LX / CHUNK)},${Math.floor(LY / CHUNK)}`);
+    const rectTuple = afterRectA.data.chunks[`${Math.floor(LX / CHUNK)},${Math.floor(LY / CHUNK)}`].pixels.find((p) => p[0] === LX % CHUNK && p[1] === LY % CHUNK);
+    ok('permanent-protected pixel still owned by CCief after rect attempt', rectTuple && rectTuple[4] === lockedId && rectTuple[2] === 4, rectTuple);
+    // 自己可以正常改色、擦除
+    const ownPaint = await call('POST', '/api/paint', { token: lockedToken, body: { x: LX, y: LY, color: 7 } });
+    ok('owner can still repaint own permanent-protected pixel', ownPaint.status === 200 && ownPaint.data.type === 'painted' && ownPaint.data.pixel.ownerId === lockedId && ownPaint.data.pixel.color === 7 && ownPaint.data.points === 1, ownPaint.data);
+    const ownErase = await call('POST', '/api/erase', { token: lockedToken, body: { shape: 'rect', x1: LX, y1: LY, x2: LX, y2: LY } });
+    ok('owner can still erase own permanent-protected pixel', ownErase.status === 200 && ownErase.data.erased === 1 && ownErase.data.blocked === 0 && ownErase.data.points === 1, ownErase.data);
     const lockedDb = withDb((db) => db.prepare('SELECT points FROM users WHERE id = ?').get(lockedId));
     ok('locked account: database keeps points = 1', Number(lockedDb.points) === 1, lockedDb);
     // 超贵保护也能买（不出现 402 NO_POINTS）

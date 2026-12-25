@@ -212,6 +212,10 @@ module.exports = {
   LOCKED_POINTS_USERNAMES: ['CCief'],
   LOCKED_POINTS: 1,
 
+  // 永久保护：这些账号画下的像素永远不能被其他玩家修改 / 覆盖 / 擦除（自己照常可以改、可以擦）
+  // 对别人的尝试直接挡下（不消耗次数，也不扣对方积分）；新建的像素同样自动永久保护
+  PERMANENT_PROTECT_USERNAMES: ['CCief'],
+
   // 经济系统
   START_POINTS: 20, // 新账号初始积分
   REGEN_INTERVAL_MS: 15_000, // 每 15 秒 +1 积分（离线也累积，上限为止）
