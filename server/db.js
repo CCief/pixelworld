@@ -105,7 +105,7 @@ CREATE TABLE IF NOT EXISTS user_regions (
   PRIMARY KEY (user_id, region)
 );
 
--- 商店背包：可叠加道具记数量，一次性道具（线画笔）记 1
+-- 商店背包：可叠加道具记数量，一次性道具（线画笔/面画笔）记 1
 CREATE TABLE IF NOT EXISTS inventory (
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   item_id TEXT NOT NULL,
@@ -113,6 +113,26 @@ CREATE TABLE IF NOT EXISTS inventory (
   updated_at INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (user_id, item_id)
 );
+
+-- 区域保护：每次购买记一条，mode 为 NULL / expires_at = 0 表示尚未使用的兑换券
+--   mode = 'all'  保护该用户拥有的所有像素；mode = 'area' 保护矩形区域 x1..x2, y1..y2
+--   使用后 expires_at = 使用时刻 + 5 小时，n_left 为还能抵挡的攻击次数
+CREATE TABLE IF NOT EXISTS protections (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  mode TEXT,
+  x1 INTEGER NOT NULL DEFAULT 0,
+  y1 INTEGER NOT NULL DEFAULT 0,
+  x2 INTEGER NOT NULL DEFAULT 0,
+  y2 INTEGER NOT NULL DEFAULT 0,
+  n_total INTEGER NOT NULL,
+  n_left INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_protections_user ON protections(user_id);
+CREATE INDEX IF NOT EXISTS idx_protections_active ON protections(expires_at, n_left);
 
 -- 画布索引：让同步轮询不再扫描 pixels 表
 --   chunks  : 每个非空区块一行；sectors : 每 16×16 个区块（1024×1024 像素）一行

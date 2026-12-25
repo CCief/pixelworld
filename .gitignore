@@ -8,3 +8,5 @@ tests/.tmp/
 .wrangler/
 cloudflare/seed.sql
 tests/.cf-test-state/
+.env.local
+.netlify/

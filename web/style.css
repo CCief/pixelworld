@@ -1594,3 +1594,336 @@ body.api-down .view-controls {
   line-height: 1.65;
   color: var(--faint);
 }
+
+/* ============================== 画笔展开菜单 / 面画笔 / 擦除 / 区域保护 ============================== */
+
+.brush-wrap {
+  position: relative;
+  flex: none;
+}
+
+.brush-current {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 11px;
+  border: 1px solid var(--line);
+  background: rgba(3, 7, 15, 0.55);
+  color: var(--text);
+  font-family: inherit;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.brush-current:hover {
+  border-color: rgba(94, 234, 212, 0.4);
+}
+
+.brush-wrap.open .brush-current {
+  border-color: rgba(94, 234, 212, 0.55);
+  background: rgba(94, 234, 212, 0.08);
+}
+
+.brush-current-icon {
+  display: inline-flex;
+  width: 18px;
+  height: 18px;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  color: #5eead4;
+}
+
+.brush-current-icon svg {
+  width: 17px;
+  height: 17px;
+  display: block;
+}
+
+.brush-current-text {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+  line-height: 1.15;
+  text-align: left;
+}
+
+.brush-current-text #brushCurrentName {
+  font-size: 12px;
+  font-weight: 800;
+  white-space: nowrap;
+}
+
+.brush-current-sub {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--faint);
+  white-space: nowrap;
+}
+
+.brush-caret {
+  font-size: 10px;
+  color: var(--muted);
+  margin-left: 2px;
+}
+
+.brush-menu {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 10px);
+  width: 300px;
+  max-width: calc(100vw - 24px);
+  max-height: min(62vh, 430px);
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px;
+  border-radius: 14px;
+  border: 1px solid rgba(148, 163, 184, 0.26);
+  background: rgba(8, 12, 22, 0.97);
+  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.58);
+  z-index: 60;
+}
+
+.brush-menu-title {
+  margin: 0 4px;
+  font-size: 10.5px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  color: var(--faint);
+}
+
+.brush-menu-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.brush-menu .tool-btn {
+  display: grid;
+  grid-template-columns: 18px 1fr;
+  grid-template-areas: "icon name" "icon cost";
+  align-items: center;
+  column-gap: 7px;
+  row-gap: 1px;
+  padding: 7px 9px;
+  border: 1px solid rgba(148, 163, 184, 0.13);
+  border-radius: 9px;
+  background: rgba(148, 163, 184, 0.055);
+  text-align: left;
+  white-space: normal;
+  cursor: pointer;
+}
+
+.brush-menu .tool-btn svg {
+  grid-area: icon;
+  width: 15px;
+  height: 15px;
+  margin: 0 auto;
+}
+
+.brush-menu .tool-btn .tool-name {
+  grid-area: name;
+  font-size: 12px;
+  font-weight: 700;
+  color: inherit;
+}
+
+.brush-menu .tool-btn .cost {
+  grid-area: cost;
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--faint);
+}
+
+.brush-menu .tool-btn.active {
+  background: linear-gradient(135deg, rgba(94, 234, 212, 0.2), rgba(129, 140, 248, 0.2));
+  color: #ccfbf1;
+  box-shadow: inset 0 0 0 1px rgba(94, 234, 212, 0.36);
+}
+
+.brush-menu .tool-btn[data-tool="protect"].active {
+  background: linear-gradient(135deg, rgba(56, 189, 248, 0.2), rgba(129, 140, 248, 0.22));
+  color: #e0f2fe;
+  box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.42);
+}
+
+.brush-menu .tool-btn[data-tool="line_erase"].active,
+.brush-menu .tool-btn[data-tool="rect_erase"].active {
+  background: linear-gradient(135deg, rgba(251, 113, 133, 0.2), rgba(251, 191, 36, 0.14));
+  color: #ffe4e6;
+  box-shadow: inset 0 0 0 1px rgba(251, 113, 133, 0.42);
+}
+
+.brush-thick {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 4px 2px;
+  border-top: 1px solid rgba(148, 163, 184, 0.14);
+}
+
+.brush-thick-label {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--muted);
+  margin-right: 2px;
+}
+
+.brush-step {
+  width: 26px;
+  height: 26px;
+  font-size: 15px;
+  line-height: 1;
+  padding: 0;
+}
+
+.brush-thick-value {
+  min-width: 26px;
+  text-align: center;
+  font-size: 13px;
+  font-weight: 800;
+  color: #99f6e4;
+  font-variant-numeric: tabular-nums;
+}
+
+.brush-thick-hint {
+  flex-basis: 100%;
+  font-size: 10px;
+  color: var(--faint);
+  line-height: 1.4;
+}
+
+.protect-badge {
+  background: rgba(56, 189, 248, 0.16);
+  border-color: rgba(56, 189, 248, 0.45);
+  color: #bae6fd;
+}
+
+.protect-card {
+  border-color: rgba(251, 191, 36, 0.32);
+  background: linear-gradient(135deg, rgba(251, 191, 36, 0.065), rgba(56, 189, 248, 0.035));
+}
+
+.protect-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
+
+.protect-n-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--muted);
+  font-weight: 700;
+}
+
+.protect-n-input {
+  width: 128px;
+  padding: 7px 9px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: rgba(3, 7, 15, 0.6);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.protect-n-input:focus {
+  outline: none;
+  border-color: rgba(251, 191, 36, 0.55);
+}
+
+.protect-price-wrap {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--muted);
+  font-weight: 700;
+}
+
+.protect-price-wrap b {
+  color: #fcd34d;
+  font-size: 15px;
+  font-variant-numeric: tabular-nums;
+}
+
+.protect-hint {
+  font-size: 10.5px;
+  line-height: 1.55;
+  color: var(--faint);
+}
+
+.protect-hint.warn {
+  color: #fca5a5;
+}
+
+.protect-buy {
+  min-width: 128px;
+}
+
+.prot-list {
+  margin-bottom: 4px;
+}
+
+.prot-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  background: rgba(56, 189, 248, 0.06);
+}
+
+.prot-item.active {
+  border-color: rgba(94, 234, 212, 0.3);
+  background: rgba(94, 234, 212, 0.055);
+}
+
+.prot-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.prot-main b {
+  font-size: 12px;
+  color: var(--text);
+}
+
+.prot-main span {
+  font-size: 10.5px;
+  color: var(--muted);
+  line-height: 1.45;
+}
+
+.protect-use-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 8px 0 12px;
+}
+
+@media (max-width: 760px) {
+  .brush-menu {
+    left: 50%;
+    transform: translateX(-50%);
+    bottom: calc(100% + 8px);
+  }
+}

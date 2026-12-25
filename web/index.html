@@ -6,8 +6,16 @@
   <meta name="theme-color" content="#070a12">
   <meta name="description" content="PixelWorld —— 一亿 × 一亿的多人公共像素画布。用积分绘制像素、叠加护盾，和所有人一起争夺这片无限画布。">
   <title>PixelWorld · 亿万像素画布</title>
+  <script>
+    // GitHub Pages 是 HTTPS，无法直接调用 HTTP 内网穿透后端；打开旧链接时自动跳到穿透地址
+    (function () {
+      if (/(^|\.)github\.io$/i.test(location.hostname)) {
+        location.replace('https://frp-end.com:20075/' + location.search + location.hash);
+      }
+    })();
+  </script>
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="style.css?v=20261225a">
+  <link rel="stylesheet" href="style.css?v=20261226a">
 </head>
 <body>
   <header class="topbar">
@@ -58,7 +66,7 @@
       <div class="insp-body hidden" id="inspectorBody">
         <span class="insp-swatch empty" id="inspSwatch" aria-hidden="true"></span>
         <div class="insp-info">
-          <div class="insp-line1"><span id="inspOwner" class="insp-owner">空地</span><span id="inspShields" class="shield-badge hidden"></span><span id="inspBarrier" class="shield-badge barrier-badge hidden"></span></div>
+          <div class="insp-line1"><span id="inspOwner" class="insp-owner">空地</span><span id="inspShields" class="shield-badge hidden"></span><span id="inspBarrier" class="shield-badge barrier-badge hidden"></span><span id="inspProtect" class="shield-badge protect-badge hidden"></span></div>
           <div class="insp-line2"><span id="inspCoords" class="mono"></span><span id="inspColorText"></span></div>
         </div>
       </div>
@@ -66,23 +74,52 @@
     </section>
 
     <section class="hud palette-bar" aria-label="工具与颜色">
-      <div class="tool-switch" role="tablist" aria-label="选择工具">
-        <button type="button" class="tool-btn active" data-tool="paint" role="tab" aria-selected="true" title="绘制 / 改色：每次 1 积分">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
-          <span>绘制</span><span class="cost" id="paintCostLabel">1 积分</span>
+      <div class="brush-wrap" id="brushWrap">
+        <button type="button" class="brush-current" id="brushMenuBtn" aria-haspopup="true" aria-expanded="false" title="展开画笔工具菜单（绘制 / 护盾 / 线画笔 / 面画笔 / 线擦除 / 面擦除）">
+          <span class="brush-current-icon" id="brushCurrentIcon" aria-hidden="true"></span>
+          <span class="brush-current-text"><span id="brushCurrentName">绘制</span><span class="brush-current-sub" id="brushCurrentSub">1 积分/格</span></span>
+          <span class="brush-caret" aria-hidden="true">▾</span>
         </button>
-        <button type="button" class="tool-btn" data-tool="protect" role="tab" aria-selected="false" title="给属于自己的像素叠加护盾：每层 1 积分；在商店购买道具后也可在此使用">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/></svg>
-          <span>护盾</span><span class="cost" id="shieldCostLabel">1 积分</span>
-        </button>
-        <button type="button" class="tool-btn tool-line locked" data-tool="line" role="tab" aria-selected="false" title="线画笔：在商店购买后，依次点击两个点即可画出直线（带实时预览）">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5"/><circle cx="5" cy="19" r="2"/><circle cx="19" cy="5" r="2"/></svg>
-          <span>线画笔</span><span class="cost" id="lineToolLabel">未购买</span>
-        </button>
+        <div class="brush-menu hidden" id="brushMenu" role="menu" aria-label="画笔工具">
+          <div class="brush-menu-title">画笔工具</div>
+          <div class="brush-menu-grid">
+            <button type="button" class="tool-btn active" data-tool="paint" role="menuitemradio" aria-checked="true" title="绘制 / 改色：每格 1 积分">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+              <span class="tool-name">绘制</span><span class="cost" id="paintCostLabel">1 积分/格</span>
+            </button>
+            <button type="button" class="tool-btn" data-tool="protect" role="menuitemradio" aria-checked="false" title="给属于自己的像素叠加护盾：每层 1 积分；在商店购买道具后也可用于道具使用">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/></svg>
+              <span class="tool-name">护盾</span><span class="cost" id="shieldCostLabel">1 积分/层</span>
+            </button>
+            <button type="button" class="tool-btn locked" data-tool="line" role="menuitemradio" aria-checked="false" title="线画笔：在商店购买后可用，可调粗细，依次点击两个点画直线（带实时预览）">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5"/><circle cx="5" cy="19" r="2"/><circle cx="19" cy="5" r="2"/></svg>
+              <span class="tool-name">线画笔</span><span class="cost" id="lineToolLabel">未购买</span>
+            </button>
+            <button type="button" class="tool-btn locked" data-tool="rect" role="menuitemradio" aria-checked="false" title="面画笔：在商店购买后可用，依次点击两个对角点画长方形（带实时预览）">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="7" width="14" height="10" rx="1"/><circle cx="5" cy="17" r="2"/><circle cx="19" cy="7" r="2"/></svg>
+              <span class="tool-name">面画笔</span><span class="cost" id="rectToolLabel">未购买</span>
+            </button>
+            <button type="button" class="tool-btn" data-tool="line_erase" role="menuitemradio" aria-checked="false" title="线擦除：不消耗积分，擦掉无保护像素每个 +0.05 积分，可调粗细">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 21-4-4 10-10 4 4-10 10Z"/><path d="M22 21H7"/><path d="m5 17 4-4"/></svg>
+              <span class="tool-name">线擦除</span><span class="cost erase-rate-label">+0.05 积分/格</span>
+            </button>
+            <button type="button" class="tool-btn" data-tool="rect_erase" role="menuitemradio" aria-checked="false" title="面擦除：不消耗积分，擦掉无保护像素每个 +0.05 积分">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="13" height="13" rx="1"/><path d="m8 15 5-5"/><path d="M3 21h18"/></svg>
+              <span class="tool-name">面擦除</span><span class="cost erase-rate-label">+0.05 积分/格</span>
+            </button>
+          </div>
+          <div class="brush-thick" id="brushThickRow">
+            <span class="brush-thick-label">线笔粗细</span>
+            <button type="button" class="icon-btn brush-step" id="thickMinus" aria-label="减小粗细" title="减小粗细">−</button>
+            <span class="brush-thick-value" id="thickValue">1</span>
+            <button type="button" class="icon-btn brush-step" id="thickPlus" aria-label="增大粗细" title="增大粗细">+</button>
+            <span class="brush-thick-hint">线画笔 / 线擦除通用（1 ~ 16 格）</span>
+          </div>
+        </div>
       </div>
       <div class="use-chip hidden" id="useChip">
         <span id="useChipText"></span>
-        <button type="button" class="use-chip-x" id="useChipCancel" aria-label="取消使用道具" title="取消">&times;</button>
+        <button type="button" class="use-chip-x" id="useChipCancel" aria-label="取消" title="取消">&times;</button>
       </div>
       <div class="palette-wrap">
         <div class="palette" id="palette" aria-label="16 种颜色"></div>
@@ -171,7 +208,7 @@
       <ol class="rules" id="rulesList"></ol>
       <div class="server-config">
         <h3>后端服务器设置</h3>
-        <p class="muted">数据默认保存在 Cloudflare（Pages Functions + D1 数据库），全球可访问。这里只用于临时切换后端地址，例如本机调试 <code>http://localhost:8787</code>（留空表示使用当前站点同源）。</p>
+        <p class="muted">数据保存在本机后端（Node.js + SQLite），通过 SakuraFrp 内网穿透发布到 <code>https://frp-end.com:20075</code>。这里一般留空（使用当前站点同源），只在调试时临时切换后端地址。</p>
         <form id="apiForm" class="api-form" autocomplete="off">
           <input id="apiBaseInput" type="url" placeholder="https://your-backend.example.com" spellcheck="false">
           <button type="submit" class="btn btn-small btn-primary">保存并重连</button>
@@ -193,7 +230,25 @@
     </div>
   </div>
 
-  <script src="config.js?v=20261225a"></script>
-  <script src="app.js?v=20261225a"></script>
+  <!-- 区域保护：选择保护方式 -->
+  <div class="modal-backdrop hidden" id="protectUseModal" role="dialog" aria-modal="true" aria-labelledby="protectUseTitle">
+    <div class="modal modal-small protect-use-modal">
+      <button type="button" class="modal-close" data-close-modal aria-label="关闭">&times;</button>
+      <div class="modal-head">
+        <h2 id="protectUseTitle">使用区域保护</h2>
+        <p class="lead" id="protectUseDesc">请选择保护方式：</p>
+      </div>
+      <div class="protect-use-actions">
+        <button type="button" class="btn btn-primary btn-block" id="protectUseAll">保护我当前的所有像素</button>
+        <button type="button" class="btn btn-block" id="protectUseArea">在画布上框选一个矩形区域</button>
+      </div>
+      <div class="modal-foot">
+        <p>生效后持续 5 小时，共抵挡对应次数的攻击；被挡下的修改颜色不变，仍扣攻击者积分。区域保护会在地图上显示蓝色虚线框。</p>
+      </div>
+    </div>
+  </div>
+
+  <script src="config.js?v=20261226a"></script>
+  <script src="app.js?v=20261226a"></script>
 </body>
 </html>

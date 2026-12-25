@@ -1,21 +1,16 @@
 {
   "name": "pixelworld",
-  "version": "1.4.0",
+  "version": "1.7.0",
   "private": true,
-  "description": "PixelWorld - 一亿 × 一亿的多人公共像素画布（Cloudflare Pages + D1 云端后端，含随机日常任务、连续签到、商店道具与线画笔，chunks/sectors 索引让同步轮询极省读取额度，另含零依赖 Node.js 本地后端）",
+  "description": "PixelWorld - 一亿 × 一亿的多人公共像素画布（本机 Node.js 零依赖后端 + SQLite，经 SakuraFrp 内网穿透发布：画笔展开菜单、面画笔、粗细直线、线/面擦除赚积分、区域/全体保护道具）",
   "main": "server/index.js",
   "scripts": {
     "start": "node --no-warnings server/index.js",
     "dev": "node --no-warnings --watch server/index.js",
     "test": "node --no-warnings tests/smoke.mjs",
-    "cf:dev": "wrangler pages dev",
-    "deploy": "wrangler pages deploy",
-    "seed": "node --no-warnings scripts/make-d1-seed.cjs"
+    "restore:d1": "node --no-warnings scripts/restore-d1-export.cjs"
   },
   "engines": {
     "node": ">=22.5.0"
-  },
-  "devDependencies": {
-    "wrangler": "^4.177.0"
   }
 }

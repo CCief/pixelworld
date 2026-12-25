@@ -1,30 +1,42 @@
 # PixelWorld · 亿万像素画布
 
 一张 **100,000,000 × 100,000,000** 的公共像素画布（坐标 `0 ~ 99,999,999`，共 16 种颜色）。
-注册账号（昵称 + 密码）后，用积分控制任意像素、给像素叠加护盾/屏障，还可以在商店买道具和线画笔。
-当前版本 `1.4.0`。
+注册账号（昵称 + 密码）后，用积分控制任意像素、给像素叠加护盾/屏障/区域保护，还可以在商店买道具和画笔、用擦除工具把无保护像素擦掉换积分。
+当前版本 `1.7.0`。
 
-- **当前架构：全云端** —— 前端静态页面 + 后端接口 + 数据库都在 Cloudflare，免费额度内运行，**不需要开着自己的电脑**，全球玩家就近访问边缘节点。
-- **只有一个入口：账号（昵称 + 密码）**。v1.3.0 已**删除临时登录 / 临时体验**（`POST /api/register` 已移除，旧临时账号无法再登录，数据仍保留在库里）。
-- **两个前端入口，同一份数据**（都调用同一个后端）：
-  - **Cloudflare Pages（推荐，前后端同源）**：<https://pixelworld-canvas.pages.dev/>
-  - **GitHub Pages 前端**：<https://ccief.github.io/pixelworld/>（跨域调用同一个后端，已验证 CORS）
+- **当前部署：本机 Node 后端 + SakuraFrp 内网穿透** —— 后端 `server/`（零依赖，SQLite 存于 `data/pixelworld.db`）监听 `127.0.0.1:32768`，SakuraFrp 隧道（合肥节点 `frp-end.com:20075`，已开「自动 HTTPS」）转发到该端口；**页面和接口同源**，一个地址全包：
+  - **线上入口**：<https://frp-end.com:20075/>（自签证书，首次访问需点「高级 → 继续前往」）
+  - 旧 GitHub Pages 前端 <https://ccief.github.io/pixelworld/> 会自动跳转到上面地址
   - 源码仓库：<https://github.com/CCief/pixelworld>
+- **账号只有一种：昵称 + 密码（正式账号，永久有效）**；临时登录已删除。
+- **保持在线前提**：你的电脑需开机、运行 `start-frp.cmd`（启动后端）且 SakuraFrp 客户端/服务在运行（隧道 `30282998` 已设为自动启动）。
 
 ```
 玩家浏览器
-   ├─ 打开页面 ──▶ Cloudflare Pages（web/ 静态文件） 或 GitHub Pages（web/ 静态文件）
-   └─ 读写数据 ──▶ Pages Functions：functions/api/[[path]].js（/api/*）
-                        │  D1 绑定 env.DB
-                        ▼
-                   Cloudflare D1 数据库 pixelworld-db（APAC）
+   └─ https://frp-end.com:20075/  (SakuraFrp 节点 TLS 终止，自签或 nyat.app 证书)
+        └─▶ 本机 Node 后端 127.0.0.1:32768（server/index.js，同源托管 web/ 与 /api/*）
+               └─▶ SQLite：data/pixelworld.db
                    users / sessions / pixels / chunks / sectors / kv / user_stats / user_daily
-                   / task_claims / user_regions / inventory（_guard 仅用于写入并发保护）
+                   / task_claims / user_regions / inventory / protections
 ```
 
 ---
 
-## 本版（1.4.0）新内容：修复 D1 免费读取额度被轮询打爆
+## 本版（1.7.0）新内容：擦除 / 面画笔 / 画笔菜单 / 区域保护
+
+| 需求 | 实现 |
+| --- | --- |
+| 擦除像素 | 新增 `POST /api/erase`（`shape: 'line' | 'rect'`）。**不消耗积分**；擦掉任意玩家（包括自己）**无保护**的像素，每格奖励 **+0.05 积分**（保留两位小数，受 50000 上限截断）；有护盾 / 屏障 / 区域保护 / 全体保护的像素跳过，空格子跳过；被擦空的区块自动从 `chunks/sectors` 索引移除 |
+| 面画笔 | 商店新增 **面画笔** 400 积分（一次性，`rect_brush`）；`POST /api/rect` 以两点为对角画长方形，最多 4096 格，每格 1 积分，带实时预览 |
+| 画笔展开菜单 | 左下角「画笔」按钮展开菜单，统一收纳 绘制 / 护盾 / 线画笔 / 面画笔 / 线擦除 / 面擦除；线画笔与线擦除可调 **粗细 1~16 格**（方形笔刷），当前工具与副标题实时显示 |
+| 线擦除 / 面擦除 | 都是两点工具 + 实时预览：可擦除格用玫红 × 标记并显示预计收益；受保护格用橙色边框标出并提示「受保护无法擦除」 |
+| 线画笔粗细 | `POST /api/line` 增加 `thickness`（1~16），中心线仍限 256 格，按粗细扩展后总格数限 4096；面画笔/擦除/擦除线同样受 4096 总格数限制 |
+| 商店区域保护 | 购买前填 n（1 ~ 100,000,000），**价格 = n × max(0.5, 1 − 0.5×√(n/676767))**（保留两位小数，前后端同一公式实时预览）。购买得到一张未使用的保护券；「我的保护」里点「使用」可选：**保护我当前拥有的全部像素**（动态覆盖归属自己的像素）或**在画布上框选一个矩形区域**（点两个对角点，带预览）。生效 **5 小时**，期间共抵挡 **n 次**攻击；攻击被挡下时颜色/归属不变，仍扣攻击者积分，消耗顺序为 **区域/全体保护 → 屏障 → 护盾**。生效中的区域会在地图上以蓝色虚线框显示并标注剩余次数，所有客户端可见 |
+| 积分小数 | 积分统一保留两位小数存储/返回/显示（整数不显示小数点），擦除奖励、保护价格都支持小数 |
+
+---
+
+## 历史版本（1.4.0）：修复 D1 免费读取额度被轮询打爆
 
 **事故**：线上全部接口返回 HTTP 500（前端提示「无法连接后端服务（HTTP 500）」）。原因是 Cloudflare D1 免费版**每天 500 万行读取**被用光（错误码 7500），当天所有查询/写入都会被拒绝，直到 **北京时间次日 08:00**（= UTC 0 点）额度重置。
 
@@ -228,47 +240,43 @@ SMOKE_BASE=http://127.0.0.1:8788 node tests/cloud-concurrency.mjs # 20 项并发
 ## 目录结构
 
 ```
-web/                     ★ 纯静态前端（Cloudflare Pages 与 GitHub Pages 的站点根目录）
+web/                     ★ 纯静态前端（由 server/ 同源托管；构建时也可单独放 GitHub Pages，会自动跳转穿透地址）
   index.html / style.css / app.js / config.js / favicon.svg
-functions/               ★ Cloudflare Pages Functions 后端（生产环境跑这个）
-  api/[[path]].js        路由入口：/api/*（与 server/index.js 的路由、返回格式一致）
-  _lib/config.js         数值 / 调色板 / 任务池 / 成就 / 商店道具
-  _lib/game.js           D1 版核心逻辑（积分、绘制/护盾/屏障/线画笔、商店、活动统计、任务、区块查询、_guard 并发重试）
-  _lib/auth.js           PBKDF2 密码、SHA-256 令牌哈希、会话
-  _lib/errors.js         HttpError
-server/                  本地 Node 后端（功能等价，可用 npm start 离线/局域网玩）
+server/                  ★ 线上后端（本机 Node.js，零依赖；SQLite 存 data/pixelworld.db）
   index.js / game.js / auth.js / db.js / config.js / errors.js
-cloudflare/schema.sql    D1 完整建表语句（含 _guard）
-cloudflare/migrations/   线上 D1 增量迁移 SQL（2026-12-24 任务/商店；2026-12-25 chunks/sectors 索引）
-scripts/make-d1-seed.cjs 把 data/pixelworld.db 导出成 D1 种子 SQL（输出 cloudflare/seed.sql，已 gitignore）
-wrangler.toml            Cloudflare Pages 项目 + D1 绑定配置
-tests/smoke.mjs          API 冒烟测试
-tests/cloud-concurrency.mjs 并发/边界测试
+start-frp.cmd            一键启动线上后端（PORT=32768, HOST=127.0.0.1, TRUST_PROXY=1）
+scripts/restore-d1-export.cjs  把早年 Cloudflare D1 导出 SQL 还原成本地 SQLite（历史迁移用）
+tests/smoke.mjs          API 冒烟测试（218 项，自动起临时 Node 后端）
+tests/cloud-concurrency.mjs  并发/边界测试
 .github/workflows/pages.yml  push 时自动发布 web/ 到 GitHub Pages
-data/                    本地 Node 模式与迁移前快照（已 .gitignore）
+data/                    SQLite 数据库与备份（已 .gitignore）
 ```
+
+---
 
 ### API 一览
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/api/health` | 健康检查 `{ok:true,time}` |
-| GET | `/api/meta` | 世界参数、调色板、经济数值、`shopItems`、`lineMaxPixels`、`regionSize` |
-| POST | `/api/account/register` | `{username, password}` → 注册账号，201 返回 `{token, user}`（`user.inventory: {}`） |
+| GET | `/api/meta` | 世界参数、调色板、经济数值、`shopItems`、`lineMaxPixels / rectMaxPixels / shapeMaxCells / maxBrushSize / eraseReward / protect`、`regionSize` |
+| POST | `/api/account/register` | `{username, password}` → 注册账号，201 返回 `{token, user}`（`user.inventory: {}`, `user.protections: []`） |
 | POST | `/api/account/login` | `{username, password}` → 登录，200 返回 `{token, user}`；失败 401 `INVALID_CREDENTIALS` |
 | POST | `/api/logout` | 注销当前会话令牌 |
-| GET | `/api/me` | 当前账号、积分、统计、`inventory`、`nextPointInMs` |
-| POST | `/api/paint` | `{x, y, color}`；返回 `placed / painted / blocked / noop`（blocked 带 `blockedBy: 'barrier' | 'shield'`，pixel 含 `barrier/barrierExpires`） |
+| GET | `/api/me` | 当前账号、积分、统计、`inventory`、`protections`（自己的保护券/生效中保护）、`nextPointInMs` |
+| POST | `/api/paint` | `{x, y, color}`；返回 `placed / painted / blocked / noop`（blocked 带 `blockedBy: 'protection' | 'barrier' | 'shield'`，被保护挡下时附 `protection:{id,mode,nLeft,expiresAt}`） |
 | POST | `/api/protect` | `{x, y}`；给自己的像素 +1 层护盾（1 积分） |
-| POST | `/api/line` | `{x1, y1, x2, y2, color}`；需已拥有线画笔，返回 `{type:'line', charged, cells, changed, skipped, blocked, tookOver, pixels[], chunkRevs, ...}` |
+| POST | `/api/line` | `{x1, y1, x2, y2, color, thickness?}`；需已拥有线画笔，粗细 1~16，中心线最长 256 格、扩展后最多 4096 格；返回 `{type:'line', thickness, charged, cells, changed, skipped, blocked, protectionHits, tookOver, pixels[], chunkRevs, ...}` |
+| POST | `/api/rect` | `{x1, y1, x2, y2, color}`；需已拥有面画笔，矩形最多 4096 格；返回格式同 `/api/line`（`type:'rect'`） |
+| POST | `/api/erase` | `{shape:'line'|'rect', x1, y1, x2, y2, thickness?}`；擦除无保护像素，每格 +0.05 积分（不扣分）；返回 `{type:'erase', erased, blocked, skipped, reward, fullReward, gained, capped, erasedCells, chunkRevs, points, ...}` |
 | POST | `/api/activity` | `{online, cx, cy, inspected, paletteMask}`；免费活动上报（在线秒数上限 60/次），返回 `{ok, newRegion, day, daily}` |
-| POST | `/api/shop/buy` | `{itemId}`；扣积分购买道具，返回 `{item, qty, inventory, points, ...}`；重复购一次性道具 409 `ALREADY_OWNED` |
-| POST | `/api/shop/use` | `{itemId, x, y}`；给自己的像素使用护盾/厚护盾/屏障（不扣积分），返回 `{type:'item_used', pixel, chunkRev, inventory, points, ...}` |
+| POST | `/api/shop/buy` | `{itemId}`；普通道具扣积分购买；`{itemId:'protect_pool', n}` 按公式价格购买区域保护券，返回 `{type:'protection_bought', protection, protections, charged, points, ...}`；重复购一次性道具 409 `ALREADY_OWNED`，非法 n 400 `INVALID_N` |
+| POST | `/api/shop/use` | 普通道具：`{itemId, x, y}` → `{type:'item_used', pixel, chunkRev, inventory, points, ...}`；区域保护券：`{itemId:'protect_pool', id, mode:'all'|'area', x1,y1,x2,y2?}` → `{type:'protection_activated', protection, protections, publicProtections, points, ...}`（5 小时有效，已用券再次使用 409 `ALREADY_USED`） |
 | GET | `/api/tasks` | 5 个每日任务（1 签到 + 4 随机）+ 16 个成就，含 `progress/target/reward/unit/claimed/claimable` |
 | POST | `/api/tasks/claim` | `{id}`；领取奖励，返回 `{task, reward, gained, capped, points, list}`；未完成 400 `TASK_NOT_DONE`、已领 409 `ALREADY_CLAIMED`、满仓 400 `POINTS_FULL` |
-| POST | `/api/sync` | `{x1,y1,x2,y2,cx,cy,have?,rev?,sig?,view?,bootstrap?}` → 视野区块 meta + 缺失/过期区块像素（每像素 8 元组 `[lx,ly,color,shields,ownerId,ownerName,barrier,barrierExpires]`），并带 `rev`（全局最新版本）与 `sig`（视野内扇区签名）；同一视野且无变化时返回 `{unchanged:true, rev, sig}`（省额度快路径）。`bootstrap:true` 附带 `meta / user(含 inventory) / tasks` |
+| POST | `/api/sync` | `{x1,y1,x2,y2,cx,cy,have?,rev?,sig?,view?,bootstrap?}` → 视野区块 meta + 缺失/过期区块像素（每像素 8 元组 `[lx,ly,color,shields,ownerId,ownerName,barrier,barrierExpires]`），带 `rev / sig / protections:{areas,all}`（公开的生效中保护）；同一视野且无变化时返回 `{unchanged:true, rev, sig}`。`bootstrap:true` 附带 `meta / user(含 inventory,protections) / tasks` |
 | GET | `/api/chunks/meta?x1&y1&x2&y2` | 视野内非空区块及版本号（兼容保留） |
-| GET | `/api/chunks/data?keys=cx,cy;cx,cy` | 区块像素数据（兼容保留） |
+| GET | `/api/chunks/data?keys=cx,cy;cx,cy` | 区块像素数据（兼容保留；空区块返回 `{rev, pixels: []}`） |
 
 读接口公开；写操作与 `/api/me` 需要 `Authorization: Bearer <token>`。旧的 `/api/register`、`/api/login`、`/api/guest` 均已移除（404）。CORS 放开（`Access-Control-Allow-Origin: *`）。
 

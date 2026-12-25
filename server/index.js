@@ -335,7 +335,23 @@ async function handleApi(req, res, url, pathname) {
     const user = requireUser(req);
     if (!limitWrite(ip)) throw new HttpError(429, 'RATE_LIMITED', '操作有点快，请稍后再试');
     const body = await readJson(req);
-    const result = game.paintLine(db, user.id, body.x1, body.y1, body.x2, body.y2, body.color);
+    const result = game.paintLine(db, user.id, body.x1, body.y1, body.x2, body.y2, body.color, body.thickness);
+    return sendJson(res, 200, result);
+  }
+
+  if (route === 'POST /api/rect') {
+    const user = requireUser(req);
+    if (!limitWrite(ip)) throw new HttpError(429, 'RATE_LIMITED', '操作有点快，请稍后再试');
+    const body = await readJson(req);
+    const result = game.paintRect(db, user.id, body.x1, body.y1, body.x2, body.y2, body.color);
+    return sendJson(res, 200, result);
+  }
+
+  if (route === 'POST /api/erase') {
+    const user = requireUser(req);
+    if (!limitWrite(ip)) throw new HttpError(429, 'RATE_LIMITED', '操作有点快，请稍后再试');
+    const body = await readJson(req);
+    const result = game.eraseShape(db, user.id, body);
     return sendJson(res, 200, result);
   }
 
@@ -357,7 +373,7 @@ async function handleApi(req, res, url, pathname) {
     const user = requireUser(req);
     if (!limitWrite(ip)) throw new HttpError(429, 'RATE_LIMITED', '操作有点快，请稍后再试');
     const body = await readJson(req);
-    const result = game.buyItem(db, user.id, body.itemId);
+    const result = game.buyItem(db, user.id, body.itemId, body.n);
     return sendJson(res, 200, result);
   }
 
@@ -365,7 +381,7 @@ async function handleApi(req, res, url, pathname) {
     const user = requireUser(req);
     if (!limitWrite(ip)) throw new HttpError(429, 'RATE_LIMITED', '操作有点快，请稍后再试');
     const body = await readJson(req);
-    const result = game.useItem(db, user.id, body.itemId, body.x, body.y);
+    const result = game.useItem(db, user.id, body);
     return sendJson(res, 200, result);
   }
 

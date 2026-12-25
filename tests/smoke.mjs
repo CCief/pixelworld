@@ -118,7 +118,7 @@ try {
     const items = Object.fromEntries((data.shopItems || []).map((it) => [it.id, it]));
     ok(
       'shop items exposed with prices',
-      data.shopItems.length === 4 &&
+      data.shopItems.length === 5 &&
         items.shield.price === 1 &&
         items.shield.hits === 1 &&
         items.thick_shield.price === 98 &&
@@ -127,10 +127,27 @@ try {
         items.barrier.hits === 5000 &&
         items.barrier.durationMs === 3600000 &&
         items.line_brush.price === 200 &&
-        items.line_brush.repeatable === false,
+        items.line_brush.repeatable === false &&
+        items.rect_brush.price === 400 &&
+        items.rect_brush.repeatable === false,
       data.shopItems
     );
-    ok('line brush limit exposed', data.lineMaxPixels === 256 && data.regionSize === 1000);
+    ok(
+      'shape/erase/protect config exposed',
+      data.lineMaxPixels === 256 &&
+        data.rectMaxPixels === 4096 &&
+        data.shapeMaxCells === 4096 &&
+        data.maxBrushSize === 16 &&
+        data.eraseReward === 0.05 &&
+        data.protect &&
+        data.protect.id === 'protect_pool' &&
+        data.protect.hours === 5 &&
+        data.protect.minN === 1 &&
+        data.protect.maxN === 100000000 &&
+        data.protect.divisor === 676767 &&
+        data.regionSize === 1000,
+      { eraseReward: data.eraseReward, protect: data.protect }
+    );
   }
 
   // =========================================================================
@@ -857,6 +874,260 @@ try {
       ok('line with insufficient points -> 402 NO_POINTS with needed cost', poorLine.status === 402 && poorLine.data.error.code === 'NO_POINTS' && /5 积分/.test(poorLine.data.error.message), poorLine.data);
       const poorChunk = await call('GET', `/api/chunks/data?keys=${Math.floor(QX / CHUNK)},${Math.floor(QY / CHUNK)}`);
       ok('failed line wrote no pixels and charged nothing', !poorChunk.data.chunks[`${Math.floor(QX / CHUNK)},${Math.floor(QY / CHUNK)}`] && (await pointsNow(tPoor)) === 3, poorChunk.data);
+    }
+
+    // =======================================================================
+    // 面画笔 / 粗细 / 擦除 / 区域保护（本地模式：需要直接设积分与改库）
+    // =======================================================================
+    if (!externalBase) {
+      const RX = 90_000_000;
+      const RY = 90_000_000;
+      const rkey = (x, y) => `${Math.floor(x / CHUNK)},${Math.floor(y / CHUNK)}`;
+      const fmt2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+      const expectProtectPrice = (n) => fmt2(n * Math.max(0.5, 1 - 0.5 * Math.sqrt(n / 676767)));
+      const featReg = await register(`Feat_${suffix}`);
+      const ft = featReg.data.token;
+      const fid = featReg.data.user.id;
+      const eraReg = await register(`Era_${suffix}`);
+      const et = eraReg.data.token;
+      const eid = eraReg.data.user.id;
+      const setPts = (id, pts) =>
+        withDb((db) => db.prepare('UPDATE users SET points = ?, last_regen = ? WHERE id = ?').run(pts, Date.now(), id));
+      const getProts = async (tk) => ((await call('GET', '/api/me', { token: tk })).data.user.protections || []);
+
+      // ---- 面画笔 ----
+      const rectNoBrush = await call('POST', '/api/rect', { token: ft, body: { x1: RX, y1: RY, x2: RX + 2, y2: RY + 1, color: 3 } });
+      ok('rect without owning rect brush -> 403 RECT_BRUSH_REQUIRED', rectNoBrush.status === 403 && rectNoBrush.data.error.code === 'RECT_BRUSH_REQUIRED', rectNoBrush.data);
+      setPts(fid, 50000);
+      const buyRect = await call('POST', '/api/shop/buy', { token: ft, body: { itemId: 'rect_brush' } });
+      ok('buy rect brush: -400 points, owned once', buyRect.status === 200 && buyRect.data.qty === 1 && buyRect.data.points === 49600 && buyRect.data.inventory.rect_brush === 1, buyRect.data);
+      const buyRectDup = await call('POST', '/api/shop/buy', { token: ft, body: { itemId: 'rect_brush' } });
+      ok('rect brush can only be bought once -> 409', buyRectDup.status === 409 && buyRectDup.data.error.code === 'ALREADY_OWNED', buyRectDup.data);
+      const buyLineForFeat = await call('POST', '/api/shop/buy', { token: ft, body: { itemId: 'line_brush' } });
+      ok('feat user also buys line brush (-200)', buyLineForFeat.status === 200 && buyLineForFeat.data.points === 49400, buyLineForFeat.data);
+      const rectUnauth = await call('POST', '/api/rect', { body: { x1: RX, y1: RY, x2: RX, y2: RY, color: 1 } });
+      ok('rect without login -> 401', rectUnauth.status === 401, rectUnauth.data);
+      const badThick = await call('POST', '/api/line', { token: ft, body: { x1: RX, y1: RY, x2: RX + 1, y2: RY, color: 1, thickness: 17 } });
+      ok('line invalid thickness -> 400 INVALID_THICKNESS', badThick.status === 400 && badThick.data.error.code === 'INVALID_THICKNESS', badThick.data);
+      const badThick2 = await call('POST', '/api/line', { token: ft, body: { x1: RX, y1: RY, x2: RX + 1, y2: RY, color: 1, thickness: 1.5 } });
+      ok('line fractional thickness -> 400 INVALID_THICKNESS', badThick2.status === 400 && badThick2.data.error.code === 'INVALID_THICKNESS', badThick2.data);
+      const rectBig = await call('POST', '/api/rect', { token: ft, body: { x1: RX, y1: RY, x2: RX + 100, y2: RY + 100, color: 3 } });
+      ok('rect > 4096 cells -> 400 RECT_TOO_LARGE', rectBig.status === 400 && rectBig.data.error.code === 'RECT_TOO_LARGE', rectBig.data);
+
+      const beforeRect = await pointsNow(ft);
+      const rect1 = await call('POST', '/api/rect', { token: ft, body: { x1: RX + 2, y1: RY + 1, x2: RX, y2: RY, color: 3 } });
+      ok(
+        'rect 3x2 (reversed corners): 6 cells placed, charged 6, points -6',
+        rect1.status === 200 &&
+          rect1.data.type === 'rect' &&
+          rect1.data.cells === 6 &&
+          rect1.data.changed === 6 &&
+          rect1.data.skipped === 0 &&
+          rect1.data.charged === 6 &&
+          rect1.data.pixels.length === 6 &&
+          rect1.data.points === fmt2(beforeRect - 6) &&
+          rect1.data.pixels.every((p) => p.color === 3 && p.ownerId === fid && p.x >= RX && p.x <= RX + 2 && p.y >= RY && p.y <= RY + 1),
+        { summary: rect1.data && { cells: rect1.data.cells, changed: rect1.data.changed, charged: rect1.data.charged, points: rect1.data.points }, beforeRect }
+      );
+      const rectSame = await call('POST', '/api/rect', { token: ft, body: { x1: RX, y1: RY, x2: RX + 2, y2: RY + 1, color: 3 } });
+      ok('rect repaint same color: skipped 6, charged 0', rectSame.status === 200 && rectSame.data.changed === 0 && rectSame.data.skipped === 6 && rectSame.data.charged === 0, rectSame.data);
+
+      // ---- 粗细直线 ----
+      const beforeThick = await pointsNow(ft);
+      const thick2 = await call('POST', '/api/line', { token: ft, body: { x1: RX + 10, y1: RY + 20, x2: RX + 14, y2: RY + 20, color: 5, thickness: 2 } });
+      const thickPts = thick2.data && thick2.data.pixels ? new Set(thick2.data.pixels.map((p) => p.x + ',' + p.y)) : new Set();
+      ok(
+        'line thickness 2 over 5 cells -> 6x2=12 cells, charged 12',
+        thick2.status === 200 &&
+          thick2.data.type === 'line' &&
+          thick2.data.thickness === 2 &&
+          thick2.data.cells === 12 &&
+          thick2.data.changed === 12 &&
+          thick2.data.charged === 12 &&
+          thickPts.size === 12 &&
+          thick2.data.points === fmt2(beforeThick - 12),
+        { summary: thick2.data && { cells: thick2.data.cells, changed: thick2.data.changed, charged: thick2.data.charged }, size: thickPts.size }
+      );
+      const thick3 = await call('POST', '/api/line', { token: ft, body: { x1: RX + 10, y1: RY + 30, x2: RX + 10, y2: RY + 30, color: 6, thickness: 3 } });
+      ok('single point with thickness 3 -> 9-cell square', thick3.status === 200 && thick3.data.cells === 9 && thick3.data.changed === 9 && thick3.data.charged === 9, thick3.data);
+      const thickTooMany = await call('POST', '/api/line', { token: ft, body: { x1: RX + 100, y1: RY + 100, x2: RX + 355, y2: RY + 100, color: 6, thickness: 16 } });
+      ok('thick long line over shape cell cap -> 400 SHAPE_TOO_LARGE', thickTooMany.status === 400 && thickTooMany.data.error.code === 'SHAPE_TOO_LARGE', thickTooMany.data);
+
+      // ---- 擦除：别人的无保护像素 → 赚 0.05/格 ----
+      const beforeErase = await pointsNow(et);
+      const eraRect = await call('POST', '/api/erase', { token: et, body: { shape: 'rect', x1: RX, y1: RY, x2: RX + 2, y2: RY + 1 } });
+      ok(
+        'erase rect erases 6 pixels of another player: +0.30 points',
+        eraRect.status === 200 &&
+          eraRect.data.type === 'erase' &&
+          eraRect.data.erased === 6 &&
+          eraRect.data.blocked === 0 &&
+          eraRect.data.gained === 0.3 &&
+          eraRect.data.erasedCells.length === 6 &&
+          eraRect.data.points === fmt2(beforeErase + 0.3),
+        { summary: eraRect.data && { erased: eraRect.data.erased, gained: eraRect.data.gained, points: eraRect.data.points }, beforeErase }
+      );
+      const chunkAfterErase = await call('GET', `/api/chunks/data?keys=${rkey(RX, RY)}`);
+      const leftAfterErase = new Set(
+        ((chunkAfterErase.data.chunks[rkey(RX, RY)] || {}).pixels || []).map(
+          (p) => Math.floor(RX / CHUNK) * CHUNK + p[0] + ',' + (Math.floor(RY / CHUNK) * CHUNK + p[1])
+        )
+      );
+      ok(
+        'erased 6 pixels removed from chunk data',
+        [...leftAfterErase].every((k) => {
+          const [x, y] = k.split(',').map(Number);
+          return !(x >= RX && x <= RX + 2 && y >= RY && y <= RY + 1);
+        }),
+        [...leftAfterErase]
+      );
+      const eraEmpty = await call('POST', '/api/erase', { token: et, body: { shape: 'rect', x1: RX, y1: RY, x2: RX + 2, y2: RY + 1 } });
+      ok('erasing empty cells: erased 0, skipped 6, no points', eraEmpty.status === 200 && eraEmpty.data.erased === 0 && eraEmpty.data.skipped === 6 && eraEmpty.data.gained === 0 && (await pointsNow(et)) === fmt2(beforeErase + 0.3), eraEmpty.data);
+      // 独立区块被擦空后应从索引消失
+      const EX0 = RX + 1000;
+      const EY0 = RY + 1000;
+      await call('POST', '/api/paint', { token: ft, body: { x: EX0, y: EY0, color: 7 } });
+      const eraSolo = await call('POST', '/api/erase', { token: et, body: { shape: 'rect', x1: EX0, y1: EY0, x2: EX0, y2: EY0 } });
+      const metadata = await call('GET', `/api/chunks/meta?x1=${EX0 - 64}&y1=${EY0 - 64}&x2=${EX0 + 64}&y2=${EY0 + 64}`);
+      const chunksData = await call('GET', `/api/chunks/data?keys=${rkey(EX0, EY0)}`);
+      ok(
+        'erasing the last pixel of a chunk removes it from chunks index/meta',
+        eraSolo.status === 200 && eraSolo.data.erased === 1 && eraSolo.data.gained === 0.05 && !chunksData.data.chunks[rkey(EX0, EY0)] && !(metadata.data.chunks || []).some((c) => c[0] === Math.floor(EX0 / CHUNK) && c[1] === Math.floor(EY0 / CHUNK)),
+        { era: eraSolo.data, meta: metadata.data, data: chunksData.data }
+      );
+
+      // 线擦除（带粗细）擦掉 5 格直线
+      const beforeLineErase = await pointsNow(et);
+      const eraLine = await call('POST', '/api/erase', { token: et, body: { shape: 'line', x1: RX + 10, y1: RY + 20, x2: RX + 14, y2: RY + 20, thickness: 2 } });
+      ok('line erase thickness 2 erases 12 pixels: +0.60 points', eraLine.status === 200 && eraLine.data.erased === 12 && eraLine.data.gained === 0.6 && eraLine.data.points === fmt2(beforeLineErase + 0.6), eraLine.data);
+
+      // ---- 受保护像素无法被擦除 ----
+      const PX = RX + 30;
+      const PY = RY + 30;
+      await call('POST', '/api/paint', { token: ft, body: { x: PX, y: PY, color: 2 } });
+      await call('POST', '/api/protect', { token: ft, body: { x: PX, y: PY } });
+      const beforeShieldErase = await pointsNow(et);
+      const eraShield = await call('POST', '/api/erase', { token: et, body: { shape: 'rect', x1: PX, y1: PY, x2: PX, y2: PY } });
+      ok('pixel with shield is skipped by eraser (blocked 1, no points)', eraShield.status === 200 && eraShield.data.erased === 0 && eraShield.data.blocked === 1 && eraShield.data.gained === 0 && (await pointsNow(et)) === beforeShieldErase, eraShield.data);
+
+      // ---- 区域保护：价格、购买、激活 ----
+      setPts(fid, 50000);
+      for (const bad of [0, 100000001, 1.5, -3]) {
+        const r = await call('POST', '/api/shop/buy', { token: ft, body: { itemId: 'protect_pool', n: bad } });
+        ok(`protect n=${bad} rejected -> 400 INVALID_N`, r.status === 400 && r.data.error.code === 'INVALID_N', r.data);
+      }
+      const poorProtect = await call('POST', '/api/shop/buy', { token: et, body: { itemId: 'protect_pool', n: 1000 } });
+      ok('protect with insufficient points -> 402 NO_POINTS', poorProtect.status === 402 && poorProtect.data.error.code === 'NO_POINTS', poorProtect.data);
+      const pBeforeBuy = await pointsNow(ft);
+      const buyP1 = await call('POST', '/api/shop/buy', { token: ft, body: { itemId: 'protect_pool', n: 100 } });
+      const expPrice100 = expectProtectPrice(100);
+      ok(
+        'buy protect n=100: charged formula price, voucher unused',
+        buyP1.status === 200 &&
+          buyP1.data.type === 'protection_bought' &&
+          buyP1.data.protection.nTotal === 100 &&
+          buyP1.data.protection.nLeft === 100 &&
+          !buyP1.data.protection.used &&
+          !buyP1.data.protection.active &&
+          buyP1.data.charged === expPrice100 &&
+          buyP1.data.points === fmt2(pBeforeBuy - expPrice100) &&
+          buyP1.data.protections.length === 1,
+        { expPrice100, data: buyP1.data && { charged: buyP1.data.charged, points: buyP1.data.points, protection: buyP1.data.protection } }
+      );
+      const buyP1id = buyP1.data.protection.id;
+      const beforeUse = await pointsNow(ft);
+      const useP1 = await call('POST', '/api/shop/use', { token: ft, body: { itemId: 'protect_pool', id: buyP1id, mode: 'area', x1: PX - 2, y1: PY - 2, x2: PX + 2, y2: PY + 2 } });
+      ok(
+        'activate area protection: 5h expiry, active, no extra points',
+        useP1.status === 200 &&
+          useP1.data.type === 'protection_activated' &&
+          useP1.data.protection.active &&
+          useP1.data.protection.mode === 'area' &&
+          useP1.data.protection.expiresAt > Date.now() + 5 * 3600 * 1000 - 60000 &&
+          useP1.data.protection.expiresAt <= Date.now() + 5 * 3600 * 1000 + 5000 &&
+          useP1.data.protection.nLeft === 100 &&
+          (await pointsNow(ft)) === beforeUse,
+        useP1.data
+      );
+      const useAgain = await call('POST', '/api/shop/use', { token: ft, body: { itemId: 'protect_pool', id: buyP1id, mode: 'all' } });
+      ok('reusing a used protection voucher -> 409 ALREADY_USED', useAgain.status === 409 && useAgain.data.error.code === 'ALREADY_USED', useAgain.data);
+      const useOtherVoucher = await call('POST', '/api/shop/use', { token: et, body: { itemId: 'protect_pool', id: buyP1id, mode: 'all' } });
+      ok('activating someone else voucher -> 404 PROTECTION_NOT_FOUND', useOtherVoucher.status === 404 && useOtherVoucher.data.error.code === 'PROTECTION_NOT_FOUND', useOtherVoucher.data);
+
+      // 同步里能看到公开的保护区域
+      const syncP = await call('POST', '/api/sync', { body: { x1: PX - 200, y1: PY - 200, x2: PX + 200, y2: PY + 200, cx: PX, cy: PY, have: {} } });
+      const syncArea = syncP.data.protections && syncP.data.protections.areas.find((a) => a.id === buyP1id);
+      ok('sync exposes active area protection', !!syncArea && syncArea.x1 === PX - 2 && syncArea.x2 === PX + 2 && syncArea.nLeft === 100 && syncArea.userId === fid, syncP.data.protections);
+
+      // 攻击被区域保护挡下（消耗 1 次，颜色不变，仍扣攻击者 1 积分）
+      await call('POST', '/api/paint', { token: ft, body: { x: PX, y: PY, color: 2 } }); // 同色 noop 不影响
+      const atkBefore = await pointsNow(et);
+      const atkP1 = await call('POST', '/api/paint', { token: et, body: { x: PX, y: PY, color: 7 } });
+      ok(
+        'paint on area-protected pixel: blocked by protection, nLeft 99, color unchanged, attacker charged 1',
+        atkP1.status === 200 &&
+          atkP1.data.type === 'blocked' &&
+          atkP1.data.blockedBy === 'protection' &&
+          atkP1.data.protection &&
+          atkP1.data.protection.nLeft === 99 &&
+          atkP1.data.protection.mode === 'area' &&
+          atkP1.data.pixel.color === 2 &&
+          atkP1.data.pixel.ownerId === fid &&
+          atkP1.data.points === fmt2(atkBefore - 1),
+        atkP1.data
+      );
+      const prots1 = await getProts(ft);
+      ok('area protection nLeft persisted = 99', prots1.some((p) => p.id === buyP1id && p.nLeft === 99 && p.active), prots1);
+
+      // 区域内的其他玩家像素同样受保护（包括擦除无法擦掉）
+      const QX2 = PX + 1;
+      const QY2 = PY + 1;
+      await call('POST', '/api/paint', { token: ft, body: { x: QX2, y: QY2, color: 4 } });
+      const eraProt = await call('POST', '/api/erase', { token: et, body: { shape: 'rect', x1: QX2, y1: QY2, x2: QX2, y2: QY2 } });
+      const protsAfterErase = await getProts(ft);
+      ok(
+        'eraser skips area-protected pixel and does not consume protection',
+        eraProt.status === 200 && eraProt.data.blocked === 1 && eraProt.data.erased === 0 && protsAfterErase.find((p) => p.id === buyP1id).nLeft === 99,
+        { era: eraProt.data, prots: protsAfterErase }
+      );
+
+      // ---- 全体保护（保护自己当前拥有的所有像素） ----
+      const buyP2 = await call('POST', '/api/shop/buy', { token: ft, body: { itemId: 'protect_pool', n: 50 } });
+      ok('buy second protection n=50 with formula price', buyP2.status === 200 && buyP2.data.charged === expectProtectPrice(50) && buyP2.data.protection.nLeft === 50, buyP2.data);
+      const buyP2id = buyP2.data.protection.id;
+      const useP2 = await call('POST', '/api/shop/use', { token: ft, body: { itemId: 'protect_pool', id: buyP2id, mode: 'all' } });
+      ok('activate all-pixels protection', useP2.status === 200 && useP2.data.protection.mode === 'all' && useP2.data.protection.active, useP2.data);
+      const OUTX = RX + 60;
+      const OUTY = RY + 60; // 区域保护范围外
+      await call('POST', '/api/paint', { token: ft, body: { x: OUTX, y: OUTY, color: 8 } });
+      const atkAll = await call('POST', '/api/paint', { token: et, body: { x: OUTX, y: OUTY, color: 1 } });
+      ok(
+        'paint on pixel outside any area but owned by all-protected user -> blocked by protection (nLeft 49)',
+        atkAll.status === 200 && atkAll.data.type === 'blocked' && atkAll.data.blockedBy === 'protection' && atkAll.data.protection.nLeft === 49 && atkAll.data.pixel.color === 8,
+        atkAll.data
+      );
+      const syncAll = await call('POST', '/api/sync', { body: { x1: OUTX - 100, y1: OUTY - 100, x2: OUTX + 100, y2: OUTY + 100, cx: OUTX, cy: OUTY, have: {} } });
+      ok('sync exposes active all-protection owner', (syncAll.data.protections.all || []).some((a) => a.userId === fid && a.id === buyP2id), syncAll.data.protections);
+
+      // 保护过期后失效：可被正常占领
+      withDb((db) => db.prepare('UPDATE protections SET expires_at = ? WHERE id = ?').run(Date.now() - 1000, buyP2id));
+      const atkAfterExp = await call('POST', '/api/paint', { token: et, body: { x: OUTX, y: OUTY, color: 1 } });
+      ok('expired all-protection no longer blocks: pixel taken over', atkAfterExp.status === 200 && atkAfterExp.data.type === 'painted' && atkAfterExp.data.tookOver === true && atkAfterExp.data.pixel.ownerId === eid, atkAfterExp.data);
+
+      // 积分上限截断擦除奖励
+      await call('POST', '/api/paint', { token: ft, body: { x: RX + 70, y: RY + 70, color: 6 } });
+      await call('POST', '/api/paint', { token: ft, body: { x: RX + 71, y: RY + 70, color: 6 } });
+      setPts(eid, 49999.98);
+      const nearCap = await call('POST', '/api/erase', { token: et, body: { shape: 'rect', x1: RX + 70, y1: RY + 70, x2: RX + 71, y2: RY + 70 } });
+      ok(
+        'erase reward capped at POINT_CAP (0.10 nominal -> 0.02 gained)',
+        nearCap.status === 200 && nearCap.data.erased === 2 && nearCap.data.fullReward === 0.1 && nearCap.data.gained === 0.02 && nearCap.data.capped === true && nearCap.data.points === 50000,
+        nearCap.data
+      );
+      const eraUnauth = await call('POST', '/api/erase', { body: { shape: 'rect', x1: 0, y1: 0, x2: 0, y2: 0 } });
+      ok('erase without login -> 401', eraUnauth.status === 401, eraUnauth.data);
+      const eraBadShape = await call('POST', '/api/erase', { token: et, body: { shape: 'circle', x1: 0, y1: 0, x2: 0, y2: 0 } });
+      ok('erase invalid shape -> 400 INVALID_SHAPE', eraBadShape.status === 400 && eraBadShape.data.error.code === 'INVALID_SHAPE', eraBadShape.data);
     }
   }
 

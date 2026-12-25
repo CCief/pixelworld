@@ -121,12 +121,43 @@ const SHOP_ITEMS = [
     price: 200,
     kind: 'tool',
     repeatable: false,
-    desc: '仅能购买一次。购买后在工具栏点击「线画笔」，在画布上点一个点再点另一个点，就能画出直线（带实时预览，支持斜线）。',
+    desc: '仅能购买一次。购买后在「画笔」菜单选择「线画笔」，可调粗细（1~16 格），依次点击两个点画出直线（带实时预览，支持斜线）。',
+  },
+  {
+    id: 'rect_brush',
+    name: '面画笔',
+    price: 400,
+    kind: 'tool',
+    repeatable: false,
+    desc: '仅能购买一次。购买后在「画笔」菜单选择「面画笔」，依次点击两个对角点就能画出长方形（带实时预览）。',
   },
 ];
 
-// 线画笔：单条直线最长格数（每格 1 积分，按绘制规则处理）
+// 线画笔 / 线擦除：粗细上限（1~16 格）
+const MAX_BRUSH_SIZE = 16;
+// 直线两端点之间最长格数（中心线，不含粗细扩展）
 const MAX_LINE_PIXELS = 256;
+// 面画笔 / 面擦除：一个矩形最多覆盖的格数
+const MAX_RECT_PIXELS = 4096;
+// 任意一次笔划（含粗细扩展、矩形）实际涉及的最多不同格子数
+const MAX_SHAPE_CELLS = 4096;
+// 擦除：每擦掉 1 个无保护像素奖励的积分（不消耗积分；受保护的像素无法擦除）
+const ERASE_REWARD = 0.05;
+
+// 区域保护（商店自选次数的道具）：
+//   价格 = n × max(0.5, 1 - 0.5 × sqrt(n / 676767))，n ∈ [1, 100000000]
+//   使用后可保护「选定矩形区域」或「自己当前拥有的全部像素」，持续 5 小时，共抵挡 n 次攻击
+const PROTECT = {
+  id: 'protect_pool',
+  name: '区域保护',
+  hours: 5,
+  minN: 1,
+  maxN: 100_000_000,
+  divisor: 676_767,
+  baseRate: 1,
+  rateSlope: 0.5,
+  minRate: 0.5,
+};
 
 // 活动统计：探索区域边长（世界坐标每 1000×1000 算一个区域）
 const REGION_SIZE = 1000;
@@ -144,6 +175,11 @@ module.exports = {
   ACHIEVEMENTS,
   SHOP_ITEMS,
   MAX_LINE_PIXELS,
+  MAX_RECT_PIXELS,
+  MAX_SHAPE_CELLS,
+  MAX_BRUSH_SIZE,
+  ERASE_REWARD,
+  PROTECT,
   REGION_SIZE,
 
   // 经济系统

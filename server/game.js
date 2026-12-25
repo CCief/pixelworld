@@ -5,10 +5,23 @@ const { HttpError } = require('./errors');
 const { tx } = require('./db');
 
 const SHOP_MAP = new Map(G.SHOP_ITEMS.map((it) => [it.id, it]));
+const PROTECT_ID = G.PROTECT.id;
 
 // ---------------------------------------------------------------------------
-// 积分系统
+// 积分系统（支持小数：擦除奖励 0.05/格，统一保留 2 位小数）
 // ---------------------------------------------------------------------------
+
+/** 积分统一保留两位小数，避免浮点误差累积 */
+function round2(n) {
+  return Math.round((Number(n) || 0) * 100) / 100;
+}
+
+/** 区域保护价格 = n × max(0.5, 1 - 0.5 × sqrt(n / 676767))，保留两位小数 */
+function protectionPrice(n) {
+  const P = G.PROTECT;
+  const rate = Math.max(P.minRate, P.baseRate - P.rateSlope * Math.sqrt(n / P.divisor));
+  return round2(n * rate);
+}
 
 function loadUserById(db, id) {
   return db.prepare('SELECT * FROM users WHERE id = ?').get(id);
@@ -24,19 +37,28 @@ function accruePoints(user, now) {
   const elapsed = now - user.last_regen;
   if (elapsed < interval) return false;
   const gain = Math.floor(elapsed / interval);
-  const next = Math.min(G.POINT_CAP, user.points + gain);
+  const next = Math.min(G.POINT_CAP, round2(user.points + gain));
   user.points = next;
   user.last_regen = next >= G.POINT_CAP ? now : user.last_regen + gain * interval;
   return true;
 }
 
 function chargePoints(user, cost, now) {
-  if (user.points < cost) {
+  if (round2(user.points) < cost) {
     throw new HttpError(402, 'NO_POINTS', '积分不足，稍等片刻会自动恢复');
   }
   // 从满仓状态开始消费时，从此刻重新计算下一个恢复周期
   if (user.points >= G.POINT_CAP) user.last_regen = now;
-  user.points -= cost;
+  user.points = round2(user.points - cost);
+}
+
+/** 加积分（受上限截断），返回实际到账数额 */
+function addPoints(user, amount, now) {
+  const before = round2(user.points);
+  const after = Math.min(G.POINT_CAP, round2(before + amount));
+  user.points = after;
+  if (after >= G.POINT_CAP) user.last_regen = now;
+  return round2(after - before);
 }
 
 function savePoints(db, user) {
@@ -47,7 +69,7 @@ function pointsState(user, now) {
   const nextPointInMs =
     user.points >= G.POINT_CAP ? null : Math.max(0, user.last_regen + G.REGEN_INTERVAL_MS - now);
   return {
-    points: user.points,
+    points: round2(user.points),
     pointCap: G.POINT_CAP,
     regenIntervalMs: G.REGEN_INTERVAL_MS,
     nextPointInMs,
@@ -90,6 +112,11 @@ function getMeta() {
     shieldCost: G.SHIELD_COST,
     shopItems: G.SHOP_ITEMS.map(publicItem),
     lineMaxPixels: G.MAX_LINE_PIXELS,
+    rectMaxPixels: G.MAX_RECT_PIXELS,
+    shapeMaxCells: G.MAX_SHAPE_CELLS,
+    maxBrushSize: G.MAX_BRUSH_SIZE,
+    eraseReward: G.ERASE_REWARD,
+    protect: { ...G.PROTECT },
     regionSize: G.REGION_SIZE,
     maxChunkKeys: G.MAX_CHUNK_KEYS,
   };
@@ -103,8 +130,72 @@ function loadInventory(db, userId) {
   return out;
 }
 
+/** 公开的保护记录（未使用兑换券 mode 为 null；已过期/用尽 active=false） */
+function protectionDto(row, now) {
+  return {
+    id: Number(row.id),
+    mode: row.mode || null,
+    x1: Number(row.x1) || 0,
+    y1: Number(row.y1) || 0,
+    x2: Number(row.x2) || 0,
+    y2: Number(row.y2) || 0,
+    nTotal: Number(row.n_total) || 0,
+    nLeft: Number(row.n_left) || 0,
+    createdAt: Number(row.created_at) || 0,
+    expiresAt: Number(row.expires_at) || 0,
+    active: !!row.mode && Number(row.expires_at) > now && Number(row.n_left) > 0,
+    used: !!row.mode,
+  };
+}
+
+function listUserProtections(db, userId, now = Date.now()) {
+  const rows = db
+    .prepare('SELECT * FROM protections WHERE user_id = ? AND (expires_at = 0 OR (expires_at > ? AND n_left > 0)) ORDER BY id DESC LIMIT 100')
+    .all(userId, now);
+  return rows.map((r) => protectionDto(r, now));
+}
+
+/** 所有人可见的生效中保护：区域矩形 + 全体保护所有者（用于前端预览/叠加层） */
+function publicProtections(db, now = Date.now()) {
+  const areas = db
+    .prepare(
+      `SELECT p.id, p.user_id, p.x1, p.y1, p.x2, p.y2, p.n_left, p.expires_at, u.username AS owner_name
+       FROM protections p JOIN users u ON u.id = p.user_id
+       WHERE p.mode = 'area' AND p.expires_at > ? AND p.n_left > 0
+       ORDER BY p.expires_at ASC, p.id ASC LIMIT 200`
+    )
+    .all(now)
+    .map((r) => ({
+      id: Number(r.id),
+      userId: Number(r.user_id),
+      ownerName: r.owner_name,
+      x1: Number(r.x1),
+      y1: Number(r.y1),
+      x2: Number(r.x2),
+      y2: Number(r.y2),
+      nLeft: Number(r.n_left),
+      expiresAt: Number(r.expires_at),
+    }));
+  const all = db
+    .prepare(
+      `SELECT p.id, p.user_id, p.n_left, p.expires_at, u.username AS owner_name
+       FROM protections p JOIN users u ON u.id = p.user_id
+       WHERE p.mode = 'all' AND p.expires_at > ? AND p.n_left > 0
+       ORDER BY p.expires_at ASC, p.id ASC LIMIT 200`
+    )
+    .all(now)
+    .map((r) => ({
+      id: Number(r.id),
+      userId: Number(r.user_id),
+      ownerName: r.owner_name,
+      nLeft: Number(r.n_left),
+      expiresAt: Number(r.expires_at),
+    }));
+  return { areas, all };
+}
+
 /**
- * /api/me 使用：结算积分 + 统计我的像素/护盾 + 背包。
+ * /api/me 使用：结算积分 + 统计我的像素/护盾 + 背包 + 保护。
  */
 function getMe(db, userId) {
   const now = Date.now();
@@ -118,6 +209,7 @@ function getMe(db, userId) {
     ...publicUser(user, now),
     stats: { pixels: Number(stats.pixels) || 0, shields: Number(stats.shields) || 0 },
     inventory: loadInventory(db, userId),
+    protections: listUserProtections(db, userId, now),
   };
 }
 
@@ -478,10 +570,7 @@ function claimTask(db, userId, taskId) {
     stats.claims_total = (Number(stats.claims_total) || 0) + 1;
 
     const before = user.points;
-    const after = Math.min(G.POINT_CAP, before + reward);
-    const gained = after - before;
-    user.points = after;
-    if (after >= G.POINT_CAP) user.last_regen = now;
+    const gained = addPoints(user, reward, now);
     savePoints(db, user);
     saveStats(db, stats, now);
     db.prepare('INSERT INTO task_claims(user_id, task_id, day, reward, claimed_at) VALUES(?, ?, ?, ?, ?)').run(
@@ -576,7 +665,8 @@ function touchActivity(db, userId, input) {
 // 商店
 // ---------------------------------------------------------------------------
 
-function buyItem(db, userId, itemId) {
+function buyItem(db, userId, itemId, extra) {
+  if (itemId === PROTECT_ID) return buyProtection(db, userId, extra);
   const item = typeof itemId === 'string' ? SHOP_MAP.get(itemId) : null;
   if (!item) throw new HttpError(404, 'ITEM_NOT_FOUND', '道具不存在');
   return tx(db, () => {
@@ -605,7 +695,113 @@ function buyItem(db, userId, itemId) {
   });
 }
 
-function useItem(db, userId, itemId, x, y) {
+/** 购买区域保护：n 自选（1 ~ 100000000），价格按公式计算，生成一张未使用的保护券 */
+function buyProtection(db, userId, rawN) {
+  const P = G.PROTECT;
+  const n = Number(rawN);
+  if (!Number.isInteger(n) || n < P.minN || n > P.maxN) {
+    throw new HttpError(400, 'INVALID_N', `保护次数 n 必须是 ${P.minN} ~ ${formatIntServer(P.maxN)} 之间的整数`);
+  }
+  const price = protectionPrice(n);
+  return tx(db, () => {
+    const now = Date.now();
+    const user = loadUserById(db, userId);
+    if (!user) throw new HttpError(401, 'UNAUTHORIZED', '请先登录');
+    accruePoints(user, now);
+    if (round2(user.points) < price) {
+      throw new HttpError(
+        402,
+        'NO_POINTS',
+        `积分不足：「${P.name}」n=${n} 需要 ${formatNumServer(price)} 积分，当前只有 ${formatNumServer(user.points)} 积分`
+      );
+    }
+    chargePoints(user, price, now);
+    const info = db
+      .prepare('INSERT INTO protections(user_id, mode, n_total, n_left, created_at, expires_at) VALUES(?, NULL, ?, ?, ?, 0)')
+      .run(userId, n, n, now);
+    savePoints(db, user);
+    const row = db.prepare('SELECT * FROM protections WHERE id = ?').get(Number(info.lastInsertRowid));
+    return {
+      type: 'protection_bought',
+      item: { id: P.id, name: P.name, kind: 'protection', repeatable: true, hours: P.hours },
+      protection: protectionDto(row, now),
+      protections: listUserProtections(db, userId, now),
+      charged: price,
+      n,
+      inventory: loadInventory(db, userId),
+      ...pointsState(user, now),
+    };
+  });
+}
+
+function formatIntServer(n) {
+  return Math.round(Number(n) || 0).toLocaleString('en-US');
+}
+
+function formatNumServer(n) {
+  const v = round2(n);
+  if (Number.isInteger(v)) return String(v);
+  return v.toFixed(2).replace(/0+$/, '').replace(/\.$/, '');
+}
+
+/** 使用区域保护券：mode = 'all'（自己的全部像素）或 'area'（矩形选区） */
+function activateProtection(db, userId, input) {
+  const P = G.PROTECT;
+  const id = Number(input.id);
+  if (!Number.isInteger(id) || id <= 0) throw new HttpError(400, 'INVALID_ID', '保护道具参数无效');
+  const mode = input.mode === 'all' || input.mode === 'area' ? input.mode : null;
+  if (!mode) throw new HttpError(400, 'INVALID_MODE', '请选择保护方式：自己全部像素或选定区域');
+  let x1 = 0;
+  let y1 = 0;
+  let x2 = 0;
+  let y2 = 0;
+  if (mode === 'area') {
+    validatePixelCoords(input.x1, input.y1);
+    validatePixelCoords(input.x2, input.y2);
+    x1 = Math.min(input.x1, input.x2);
+    x2 = Math.max(input.x1, input.x2);
+    y1 = Math.min(input.y1, input.y2);
+    y2 = Math.max(input.y1, input.y2);
+  }
+  return tx(db, () => {
+    const now = Date.now();
+    const user = loadUserById(db, userId);
+    if (!user) throw new HttpError(401, 'UNAUTHORIZED', '请先登录');
+    accruePoints(user, now);
+    const row = db.prepare('SELECT * FROM protections WHERE id = ? AND user_id = ?').get(id, userId);
+    if (!row) throw new HttpError(404, 'PROTECTION_NOT_FOUND', '没有找到这个保护道具');
+    if (row.mode || Number(row.expires_at) > 0) {
+      throw new HttpError(409, 'ALREADY_USED', '这个保护道具已经使用过了');
+    }
+    const expiresAt = now + P.hours * 3600 * 1000;
+    db.prepare('UPDATE protections SET mode = ?, x1 = ?, y1 = ?, x2 = ?, y2 = ?, expires_at = ? WHERE id = ?').run(
+      mode,
+      x1,
+      y1,
+      x2,
+      y2,
+      expiresAt,
+      id
+    );
+    bumpRev(db);
+    savePoints(db, user);
+    const updated = { ...row, mode, x1, y1, x2, y2, expires_at: expiresAt };
+    return {
+      type: 'protection_activated',
+      protection: protectionDto(updated, now),
+      protections: listUserProtections(db, userId, now),
+      publicProtections: publicProtections(db, now),
+      ...pointsState(user, now),
+    };
+  });
+}
+
+function useItem(db, userId, input) {
+  if (!input || typeof input !== 'object') throw new HttpError(400, 'INVALID_BODY', '请求参数无效');
+  const itemId = input.itemId;
+  if (itemId === PROTECT_ID) return activateProtection(db, userId, input);
+  const x = input.x;
+  const y = input.y;
   const item = typeof itemId === 'string' ? SHOP_MAP.get(itemId) : null;
   if (!item) throw new HttpError(404, 'ITEM_NOT_FOUND', '道具不存在');
   if (item.kind === 'tool') throw new HttpError(400, 'NOT_USABLE', '这个道具在工具栏中使用，不需要点像素');
@@ -755,43 +951,93 @@ function currentChunkRev(db, x, y) {
   return Number(row.rev) || 0;
 }
 
+/** 当前所有生效中的保护（按最早到期 / 最小 id 优先消耗） */
+function loadActiveProtections(db, now) {
+  return db.prepare('SELECT * FROM protections WHERE expires_at > ? AND n_left > 0 ORDER BY expires_at ASC, id ASC').all(now);
+}
+
+/** 找出覆盖指定像素的保护：mode='all' 要求像素属于该保护的所有者；mode='area' 只要求坐标在矩形内 */
+function pickProtection(protections, x, y, ownerId, now) {
+  if (!protections || !protections.length) return null;
+  for (const pr of protections) {
+    if (Number(pr.n_left) <= 0 || Number(pr.expires_at) <= now) continue;
+    if (pr.mode === 'all') {
+      if (Number(pr.user_id) === Number(ownerId)) return pr;
+    } else if (pr.mode === 'area') {
+      if (x >= pr.x1 && x <= pr.x2 && y >= pr.y1 && y <= pr.y2) return pr;
+    }
+  }
+  return null;
+}
+
+function persistDirtyProtections(db, protections) {
+  if (!protections || !protections.length) return;
+  const stmt = db.prepare('UPDATE protections SET n_left = ? WHERE id = ?');
+  for (const pr of protections) {
+    if (!pr.__dirty) continue;
+    stmt.run(Number(pr.n_left) || 0, pr.id);
+    pr.__dirty = false;
+  }
+}
+
+function protectionInfo(pr) {
+  return pr ? { id: Number(pr.id), mode: pr.mode, nLeft: Number(pr.n_left) || 0, expiresAt: Number(pr.expires_at) || 0 } : null;
+}
+
 /**
  * 一次落笔的状态转移（不改库）。同色返回 null（noop，不扣分）。
  * 规则：
  *  - 空像素 → placed（归你，护盾 0）
+ *  - 别人的像素且被区域保护/全体保护覆盖 → blocked（保护次数 -1，颜色不变）
  *  - 别人的像素且屏障生效 → blocked（屏障剩余次数 -1，颜色不变）
  *  - 别人的像素且有护盾 → blocked（1 层护盾被击破，颜色不变）
- *  - 别人的无护盾像素 → painted + tookOver（归你）
+ *  - 别人的无保护像素 → painted + tookOver（归你）
  *  - 自己的像素 → painted（护盾/屏障保留）
  */
-function paintTransition(existing, userId, color, now) {
+function paintTransition(existing, userId, color, now, protections) {
   if (existing && existing.color === color) return null;
   const active = existing ? activeBarrier(existing, now) : 0;
   if (!existing) {
-    return { type: 'placed', shields: 0, barrier: 0, barrierExpires: 0, tookOver: false, blockedBy: null };
-  }
-  if (existing.owner_id !== userId && active > 0) {
-    return {
-      type: 'blocked',
-      shields: Number(existing.shields) || 0,
-      barrier: active - 1,
-      barrierExpires: Number(existing.barrier_expires) || 0,
-      tookOver: false,
-      blockedBy: 'barrier',
-    };
-  }
-  if (existing.owner_id !== userId && (Number(existing.shields) || 0) > 0) {
-    return {
-      type: 'blocked',
-      shields: (Number(existing.shields) || 0) - 1,
-      barrier: 0,
-      barrierExpires: 0,
-      tookOver: false,
-      blockedBy: 'shield',
-    };
+    return { type: 'placed', shields: 0, barrier: 0, barrierExpires: 0, tookOver: false, blockedBy: null, protection: null };
   }
   if (existing.owner_id !== userId) {
-    return { type: 'painted', shields: 0, barrier: 0, barrierExpires: 0, tookOver: true, blockedBy: null };
+    const pr = pickProtection(protections, existing.x, existing.y, existing.owner_id, now);
+    if (pr) {
+      pr.n_left = Number(pr.n_left) - 1;
+      pr.__dirty = true;
+      return {
+        type: 'blocked',
+        shields: Number(existing.shields) || 0,
+        barrier: active,
+        barrierExpires: active ? Number(existing.barrier_expires) || 0 : 0,
+        tookOver: false,
+        blockedBy: 'protection',
+        protection: pr,
+      };
+    }
+    if (active > 0) {
+      return {
+        type: 'blocked',
+        shields: Number(existing.shields) || 0,
+        barrier: active - 1,
+        barrierExpires: Number(existing.barrier_expires) || 0,
+        tookOver: false,
+        blockedBy: 'barrier',
+        protection: null,
+      };
+    }
+    if ((Number(existing.shields) || 0) > 0) {
+      return {
+        type: 'blocked',
+        shields: (Number(existing.shields) || 0) - 1,
+        barrier: 0,
+        barrierExpires: 0,
+        tookOver: false,
+        blockedBy: 'shield',
+        protection: null,
+      };
+    }
+    return { type: 'painted', shields: 0, barrier: 0, barrierExpires: 0, tookOver: true, blockedBy: null, protection: null };
   }
   return {
     type: 'painted',
@@ -800,6 +1046,7 @@ function paintTransition(existing, userId, color, now) {
     barrierExpires: active ? Number(existing.barrier_expires) || 0 : 0,
     tookOver: false,
     blockedBy: null,
+    protection: null,
   };
 }
 
@@ -833,7 +1080,8 @@ function paintPixel(db, userId, x, y, color) {
 
     const accrued = accruePoints(user, now);
     const existing = db.prepare('SELECT * FROM pixels WHERE x = ? AND y = ?').get(x, y);
-    const tr = paintTransition(existing, userId, color, now);
+    const protections = existing ? loadActiveProtections(db, now) : [];
+    const tr = paintTransition(existing, userId, color, now, protections);
 
     if (!tr) {
       if (accrued) savePoints(db, user);
@@ -868,6 +1116,7 @@ function paintPixel(db, userId, x, y, color) {
       ).run(color, userId, tr.shields, tr.barrier, tr.barrierExpires, now, rev, x, y);
     }
     touchChunkIndex(db, [[cx, cy, rev]], now);
+    persistDirtyProtections(db, protections);
 
     savePoints(db, user);
     const stats = loadStats(db, userId);
@@ -879,6 +1128,7 @@ function paintPixel(db, userId, x, y, color) {
     return {
       type: tr.type,
       blockedBy: tr.blockedBy,
+      protection: protectionInfo(tr.protection),
       charged: G.PAINT_COST,
       tookOver: tr.tookOver,
       pixel: fetchPixelDto(db, x, y),
@@ -957,20 +1207,92 @@ function lineCells(x1, y1, x2, y2) {
   return cells;
 }
 
+function normalizeThickness(raw) {
+  if (raw === undefined || raw === null) return 1;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 1 || n > G.MAX_BRUSH_SIZE) {
+    throw new HttpError(400, 'INVALID_THICKNESS', `粗细必须是 1 ~ ${G.MAX_BRUSH_SIZE} 之间的整数`);
+  }
+  return n;
+}
+
+/** 把中心线上的每个点扩展成 thickness×thickness 的方形笔刷，去重后返回全部格子 */
+function expandLineCells(baseCells, thickness) {
+  const w = thickness;
+  if (w <= 1) return baseCells.map(([x, y]) => [x, y]);
+  const start = -Math.floor((w - 1) / 2);
+  const end = start + w;
+  const seen = new Set();
+  const out = [];
+  for (const [x, y] of baseCells) {
+    for (let dy = start; dy < end; dy++) {
+      const ny = y + dy;
+      if (ny < 0 || ny >= G.WORLD_SIZE) continue;
+      for (let dx = start; dx < end; dx++) {
+        const nx = x + dx;
+        if (nx < 0 || nx >= G.WORLD_SIZE) continue;
+        const k = nx + ',' + ny;
+        if (seen.has(k)) continue;
+        seen.add(k);
+        out.push([nx, ny]);
+      }
+    }
+  }
+  return out;
+}
+
+function rectCells(x1, y1, x2, y2) {
+  const ax = Math.min(x1, x2);
+  const bx = Math.max(x1, x2);
+  const ay = Math.min(y1, y2);
+  const by = Math.max(y1, y2);
+  const out = [];
+  for (let y = ay; y <= by; y++) for (let x = ax; x <= bx; x++) out.push([x, y]);
+  return out;
+}
+
+/** 生成一次笔划涉及的全部格子（含上限校验） */
+function shapeCellsOf(shape, x1, y1, x2, y2, thickness) {
+  if (shape === 'line') {
+    const base = lineCells(x1, y1, x2, y2);
+    if (base.length > G.MAX_LINE_PIXELS) {
+      throw new HttpError(400, 'LINE_TOO_LONG', `直线太长（${base.length} 格），最多 ${G.MAX_LINE_PIXELS} 格`);
+    }
+    const cells = expandLineCells(base, thickness);
+    if (cells.length > G.MAX_SHAPE_CELLS) {
+      throw new HttpError(
+        400,
+        'SHAPE_TOO_LARGE',
+        `这条线（粗细 ${thickness}）覆盖 ${cells.length} 格，最多 ${G.MAX_SHAPE_CELLS} 格，请缩短直线或调小粗细`
+      );
+    }
+    return cells;
+  }
+  const w = Math.abs(x2 - x1) + 1;
+  const h = Math.abs(y2 - y1) + 1;
+  const total = w * h;
+  if (total > G.MAX_RECT_PIXELS) {
+    throw new HttpError(400, 'RECT_TOO_LARGE', `矩形 ${w}×${h} = ${total} 格，最多 ${G.MAX_RECT_PIXELS} 格`);
+  }
+  return rectCells(x1, y1, x2, y2);
+}
+
 /**
- * 线画笔：沿两点之间的直线逐格执行与绘制相同的规则（需要已购买线画笔）。
- * 每格消耗 PAINT_COST 积分；已经是目标颜色的格子跳过、不扣分。
+ * 线画笔 / 面画笔：按绘制规则批量落笔（需要已购买对应画笔）。
+ * 每格消耗 PAINT_COST 积分；已经是目标颜色的格子跳过、不扣分；受保护（区域/全体保护、屏障、护盾）的格子会被挡下。
+ * shape: 'line' 直线（支持粗细）| 'rect' 矩形
  */
-function paintLine(db, userId, x1, y1, x2, y2, color) {
+function paintShape(db, userId, shape, x1, y1, x2, y2, color, rawThickness) {
+  if (shape !== 'line' && shape !== 'rect') throw new HttpError(400, 'INVALID_SHAPE', '画笔形状无效');
   validatePixelCoords(x1, y1);
   validatePixelCoords(x2, y2);
   if (!Number.isInteger(color) || color < 0 || color >= G.COLORS.length) {
     throw new HttpError(400, 'INVALID_COLOR', '无效的颜色');
   }
-  const cells = lineCells(x1, y1, x2, y2);
-  if (cells.length > G.MAX_LINE_PIXELS) {
-    throw new HttpError(400, 'LINE_TOO_LONG', `直线太长（${cells.length} 格），最多 ${G.MAX_LINE_PIXELS} 格`);
-  }
+  const thickness = shape === 'line' ? normalizeThickness(rawThickness) : 1;
+  const cells = shapeCellsOf(shape, x1, y1, x2, y2, thickness);
+  const brushItem = shape === 'line' ? 'line_brush' : 'rect_brush';
+  const brushName = shape === 'line' ? '线画笔' : '面画笔';
 
   return tx(db, () => {
     const now = Date.now();
@@ -979,39 +1301,54 @@ function paintLine(db, userId, x1, y1, x2, y2, color) {
     accruePoints(user, now);
     const owned = db
       .prepare('SELECT 1 AS x FROM inventory WHERE user_id = ? AND item_id = ? AND qty > 0')
-      .get(userId, 'line_brush');
-    if (!owned) throw new HttpError(403, 'LINE_BRUSH_REQUIRED', '需要先在商店购买线画笔');
+      .get(userId, brushItem);
+    if (!owned) {
+      throw new HttpError(
+        403,
+        shape === 'line' ? 'LINE_BRUSH_REQUIRED' : 'RECT_BRUSH_REQUIRED',
+        `需要先在商店购买${brushName}`
+      );
+    }
 
     const sel = db.prepare('SELECT * FROM pixels WHERE x = ? AND y = ?');
+    const protections = loadActiveProtections(db, now);
     const ops = [];
     let blocked = 0;
+    let protectionHits = 0;
     let tookOver = 0;
     for (const [x, y] of cells) {
       const existing = sel.get(x, y);
-      const tr = paintTransition(existing, userId, color, now);
+      const tr = paintTransition(existing, userId, color, now, protections);
       if (!tr) continue;
       ops.push({ x, y, tr });
       if (tr.type === 'blocked') blocked += 1;
+      if (tr.blockedBy === 'protection') protectionHits += 1;
       if (tr.tookOver) tookOver += 1;
     }
     const skipped = cells.length - ops.length;
-    if (!ops.length) {
-      return {
-        type: 'line',
-        charged: 0,
-        cells: cells.length,
-        changed: 0,
-        skipped,
-        blocked: 0,
-        tookOver: 0,
-        pixels: [],
-        chunkRevs: {},
-        ...pointsState(user, now),
-      };
-    }
-    const cost = ops.length * G.PAINT_COST;
-    if (user.points < cost) {
-      throw new HttpError(402, 'NO_POINTS', `积分不足：这条直线需要 ${cost} 积分，当前只有 ${user.points} 积分`);
+    const emptyResult = {
+      type: shape,
+      thickness,
+      charged: 0,
+      cells: cells.length,
+      changed: 0,
+      skipped,
+      blocked: 0,
+      protectionHits: 0,
+      tookOver: 0,
+      pixels: [],
+      chunkRevs: {},
+      ...pointsState(user, now),
+    };
+    if (!ops.length) return emptyResult;
+
+    const cost = round2(ops.length * G.PAINT_COST);
+    if (round2(user.points) < cost) {
+      throw new HttpError(
+        402,
+        'NO_POINTS',
+        `积分不足：这次${shape === 'line' ? '直线' : '矩形'}需要 ${formatNumServer(cost)} 积分，当前只有 ${formatNumServer(user.points)} 积分`
+      );
     }
     chargePoints(user, cost, now);
 
@@ -1048,6 +1385,7 @@ function paintLine(db, userId, x1, y1, x2, y2, color) {
       indexEntries.push([cx, cy, rev]);
       applyPaintStats(stats, daily, tr, color);
     }
+    persistDirtyProtections(db, protections);
     touchChunkIndex(db, indexEntries, now);
     db.prepare("UPDATE kv SET v = ? WHERE k = 'rev'").run(String(rev));
     savePoints(db, user);
@@ -1056,14 +1394,134 @@ function paintLine(db, userId, x1, y1, x2, y2, color) {
 
     const pixels = ops.map((op) => fetchPixelDto(db, op.x, op.y));
     return {
-      type: 'line',
+      type: shape,
+      thickness,
       charged: cost,
       cells: cells.length,
       changed: ops.length,
       skipped,
       blocked,
+      protectionHits,
       tookOver,
       pixels,
+      chunkRevs,
+      ...pointsState(user, now),
+    };
+  });
+}
+
+function paintLine(db, userId, x1, y1, x2, y2, color, thickness) {
+  return paintShape(db, userId, 'line', x1, y1, x2, y2, color, thickness);
+}
+
+function paintRect(db, userId, x1, y1, x2, y2, color) {
+  return paintShape(db, userId, 'rect', x1, y1, x2, y2, color, 1);
+}
+
+/**
+ * 擦除（线擦除 / 面擦除）：
+ *   - 不消耗积分；每擦掉 1 个无保护像素奖励 ERASE_REWARD（0.05）积分（受积分上限截断）
+ *   - 可以擦除任意玩家（包括自己）的无保护像素；有护盾 / 屏障 / 区域保护 / 全体保护的像素跳过（不被破坏、也不消耗保护次数）
+ *   - 空格子跳过
+ */
+function eraseShape(db, userId, input) {
+  const shape = input && (input.shape === 'line' || input.shape === 'rect') ? input.shape : null;
+  if (!shape) throw new HttpError(400, 'INVALID_SHAPE', '擦除形状无效（line 或 rect）');
+  validatePixelCoords(input.x1, input.y1);
+  validatePixelCoords(input.x2, input.y2);
+  const thickness = shape === 'line' ? normalizeThickness(input.thickness) : 1;
+  const cells = shapeCellsOf(shape, input.x1, input.y1, input.x2, input.y2, thickness);
+
+  return tx(db, () => {
+    const now = Date.now();
+    const user = loadUserById(db, userId);
+    if (!user) throw new HttpError(401, 'UNAUTHORIZED', '请先登录');
+    const accrued = accruePoints(user, now);
+    const protections = loadActiveProtections(db, now);
+    const sel = db.prepare('SELECT * FROM pixels WHERE x = ? AND y = ?');
+    const del = db.prepare('DELETE FROM pixels WHERE x = ? AND y = ?');
+    let rev = Number(db.prepare("SELECT v FROM kv WHERE k = 'rev'").get().v) || 0;
+    let erased = 0;
+    let blocked = 0;
+    let skipped = 0;
+    const erasedCells = [];
+    const chunkRevs = {};
+    const affected = new Map();
+    for (const [x, y] of cells) {
+      const existing = sel.get(x, y);
+      if (!existing) {
+        skipped += 1;
+        continue;
+      }
+      const protectedBy =
+        (Number(existing.shields) || 0) > 0 ||
+        activeBarrier(existing, now) > 0 ||
+        !!pickProtection(protections, x, y, existing.owner_id, now);
+      if (protectedBy) {
+        blocked += 1;
+        continue;
+      }
+      del.run(x, y);
+      erased += 1;
+      rev += 1;
+      erasedCells.push([x, y]);
+      const cx = Math.floor(x / G.CHUNK_SIZE);
+      const cy = Math.floor(y / G.CHUNK_SIZE);
+      const k = cx + ',' + cy;
+      chunkRevs[k] = rev;
+      affected.set(k, { cx, cy, rev });
+    }
+    if (!erased) {
+      if (accrued) savePoints(db, user);
+      return {
+        type: 'erase',
+        shape,
+        thickness,
+        cells: cells.length,
+        erased: 0,
+        blocked,
+        skipped,
+        reward: 0,
+        fullReward: 0,
+        gained: 0,
+        capped: false,
+        erasedCells: [],
+        chunkRevs: {},
+        ...pointsState(user, now),
+      };
+    }
+    const upSector = db.prepare(
+      `INSERT INTO sectors(sx, sy, rev) VALUES(?, ?, ?)
+       ON CONFLICT(sx, sy) DO UPDATE SET rev = MAX(sectors.rev, excluded.rev)`
+    );
+    const countChunk = db.prepare('SELECT COUNT(*) AS n FROM pixels WHERE cx = ? AND cy = ?');
+    for (const info of affected.values()) {
+      const rest = Number(countChunk.get(info.cx, info.cy).n) || 0;
+      if (rest > 0) {
+        touchChunkIndex(db, [[info.cx, info.cy, info.rev]], now);
+      } else {
+        // 区块被擦空：从索引里移除（客户端下次同步不再拿这个区块），并推进扇区签名
+        db.prepare('DELETE FROM chunks WHERE cx = ? AND cy = ?').run(info.cx, info.cy);
+        upSector.run(Math.floor(info.cx / G.SECTOR_CHUNKS), Math.floor(info.cy / G.SECTOR_CHUNKS), info.rev);
+      }
+    }
+    db.prepare("UPDATE kv SET v = ? WHERE k = 'rev'").run(String(rev));
+    const fullReward = round2(erased * G.ERASE_REWARD);
+    const gained = addPoints(user, fullReward, now);
+    savePoints(db, user);
+    return {
+      type: 'erase',
+      shape,
+      thickness,
+      cells: cells.length,
+      erased,
+      blocked,
+      skipped,
+      reward: gained,
+      fullReward,
+      gained,
+      capped: gained < fullReward,
+      erasedCells,
       chunkRevs,
       ...pointsState(user, now),
     };
@@ -1146,6 +1604,7 @@ function getChunkData(db, keys) {
      FROM pixels p JOIN users u ON u.id = p.owner_id
      WHERE p.cx = ? AND p.cy = ?`
   );
+  const chunkStmt = db.prepare('SELECT rev FROM chunks WHERE cx = ? AND cy = ?');
   for (const pair of keys) {
     if (!Array.isArray(pair) || pair.length !== 2) throw new HttpError(400, 'INVALID_KEYS', '区块参数格式错误');
     const cx = pair[0];
@@ -1161,8 +1620,13 @@ function getChunkData(db, keys) {
       throw new HttpError(400, 'INVALID_KEYS', '区块坐标超出范围');
     }
     const rows = stmt.all(cx, cy);
-    if (!rows.length) continue;
-    let maxRev = 0;
+    const chRow = chunkStmt.get(cx, cy);
+    let maxRev = Number(chRow && chRow.rev) || 0;
+    if (!rows.length) {
+      // 空区块（例如像素刚被擦空）：返回空像素列表 + 区块 rev，客户端据此清掉旧缓存
+      if (chRow) out[`${cx},${cy}`] = { rev: maxRev, pixels: [] };
+      continue;
+    }
     const pixels = rows.map((r) => {
       if (r.rev > maxRev) maxRev = r.rev;
       const barrier = activeBarrier(r, now);
@@ -1229,6 +1693,7 @@ function syncView(db, { x1, y1, x2, y2, cx, cy, have, rev, sig, view, bootstrap 
     more: stale.length > chosen.length,
     rev: kvRev,
     sig: sigNow,
+    protections: publicProtections(db, Date.now()),
   };
 }
 
@@ -1238,7 +1703,12 @@ module.exports = {
   paintPixel,
   protectPixel,
   paintLine,
+  paintRect,
+  paintShape,
+  eraseShape,
   lineCells,
+  protectionPrice,
+  round2,
   buyItem,
   useItem,
   touchActivity,
