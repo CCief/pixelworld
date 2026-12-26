@@ -138,9 +138,9 @@ try {
     );
     ok(
       'shape/erase/protect config exposed',
-      data.lineMaxPixels === 256 &&
-        data.rectMaxPixels === 4096 &&
-        data.shapeMaxCells === 4096 &&
+      data.lineMaxPixels === 300000 &&
+        data.rectMaxPixels === 300000 &&
+        data.shapeMaxCells === 300000 &&
         data.maxBrushSize === 16 &&
         data.eraseReward === 0.05 &&
         data.protect &&
@@ -820,8 +820,8 @@ try {
       ok('line invalid coords -> 400 INVALID_COORDS', lineBadCoord.status === 400 && lineBadCoord.data.error.code === 'INVALID_COORDS', lineBadCoord.data);
       const lineBadColor = await call('POST', '/api/line', { token: st, body: { x1: LX, y1: LY, x2: LX + 1, y2: LY, color: 99 } });
       ok('line invalid color -> 400 INVALID_COLOR', lineBadColor.status === 400 && lineBadColor.data.error.code === 'INVALID_COLOR', lineBadColor.data);
-      const lineTooLong = await call('POST', '/api/line', { token: st, body: { x1: 0, y1: 0, x2: 256, y2: 0, color: 5 } });
-      ok('line > 256 cells -> 400 LINE_TOO_LONG', lineTooLong.status === 400 && lineTooLong.data.error.code === 'LINE_TOO_LONG', lineTooLong.data);
+      const lineTooLong = await call('POST', '/api/line', { token: st, body: { x1: 0, y1: 0, x2: 300000, y2: 0, color: 5 } });
+      ok('line > 300000 cells -> 400 LINE_TOO_LONG', lineTooLong.status === 400 && lineTooLong.data.error.code === 'LINE_TOO_LONG', lineTooLong.data);
 
       const before = await pointsNow(st);
       const h1 = await call('POST', '/api/line', { token: st, body: { x1: LX, y1: LY, x2: LX + 4, y2: LY, color: 5 } });
@@ -940,8 +940,8 @@ try {
       ok('line invalid thickness -> 400 INVALID_THICKNESS', badThick.status === 400 && badThick.data.error.code === 'INVALID_THICKNESS', badThick.data);
       const badThick2 = await call('POST', '/api/line', { token: ft, body: { x1: RX, y1: RY, x2: RX + 1, y2: RY, color: 1, thickness: 1.5 } });
       ok('line fractional thickness -> 400 INVALID_THICKNESS', badThick2.status === 400 && badThick2.data.error.code === 'INVALID_THICKNESS', badThick2.data);
-      const rectBig = await call('POST', '/api/rect', { token: ft, body: { x1: RX, y1: RY, x2: RX + 100, y2: RY + 100, color: 3 } });
-      ok('rect > 4096 cells -> 400 RECT_TOO_LARGE', rectBig.status === 400 && rectBig.data.error.code === 'RECT_TOO_LARGE', rectBig.data);
+      const rectBig = await call('POST', '/api/rect', { token: ft, body: { x1: RX, y1: RY, x2: RX + 600, y2: RY + 600, color: 3 } });
+      ok('rect > 300000 cells -> 400 RECT_TOO_LARGE', rectBig.status === 400 && rectBig.data.error.code === 'RECT_TOO_LARGE', rectBig.data);
 
       const beforeRect = await pointsNow(ft);
       const rect1 = await call('POST', '/api/rect', { token: ft, body: { x1: RX + 2, y1: RY + 1, x2: RX, y2: RY, color: 3 } });
@@ -979,7 +979,7 @@ try {
       );
       const thick3 = await call('POST', '/api/line', { token: ft, body: { x1: RX + 10, y1: RY + 30, x2: RX + 10, y2: RY + 30, color: 6, thickness: 3 } });
       ok('single point with thickness 3 -> 9-cell square', thick3.status === 200 && thick3.data.cells === 9 && thick3.data.changed === 9 && thick3.data.charged === 9, thick3.data);
-      const thickTooMany = await call('POST', '/api/line', { token: ft, body: { x1: RX + 100, y1: RY + 100, x2: RX + 355, y2: RY + 100, color: 6, thickness: 16 } });
+      const thickTooMany = await call('POST', '/api/line', { token: ft, body: { x1: RX + 100, y1: RY + 100, x2: RX + 20099, y2: RY + 100, color: 6, thickness: 16 } });
       ok('thick long line over shape cell cap -> 400 SHAPE_TOO_LARGE', thickTooMany.status === 400 && thickTooMany.data.error.code === 'SHAPE_TOO_LARGE', thickTooMany.data);
 
       // ---- 擦除：别人的无保护像素 → 赚 0.05/格 ----
@@ -1314,6 +1314,17 @@ try {
     ok('serves index.html', res.status === 200 && /text\/html/.test(res.headers.get('content-type') || '') && html.includes('PIXEL WORLD') && html.includes('id="authModal"'), res.status);
     ok('index.html has login form and no temp-login button', html.includes('type="password"') && html.includes('id="authForm"') && !html.includes('id="guestBtn"') && !html.includes('临时体验'));
     ok('index.html has task drawer, shop drawer, line brush tool', html.includes('id="taskDrawer"') && html.includes('id="shopDrawer"') && html.includes('data-tool="line"') && html.includes('id="useChip"'));
+    ok('index.html loads i18n.js before app.js (English language pack)', html.includes('i18n.js') && html.indexOf('i18n.js') < html.indexOf('app.js'));
+    const i18nRes = await fetch(base + '/i18n.js');
+    const i18nText = await i18nRes.text();
+    ok(
+      'serves i18n.js with English dictionary and language switch',
+      i18nRes.status === 200 && /javascript/.test(i18nRes.headers.get('content-type') || '') &&
+        i18nText.includes('PW_I18N') &&
+        i18nText.includes('PixelWorld · Infinite Pixel Canvas') &&
+        i18nText.includes('Switch to English') &&
+        i18nText.includes("lang === 'en'")
+    );
     const css = await fetch(base + '/style.css');
     ok('serves style.css', css.status === 200 && /text\/css/.test(css.headers.get('content-type') || ''));
     const js = await fetch(base + '/app.js');

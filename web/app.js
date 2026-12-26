@@ -122,9 +122,9 @@
     shieldCost: 1,
     worldSize: 100000000,
     shopItems: [],
-    lineMaxPixels: 256,
-    rectMaxPixels: 4096,
-    shapeMaxCells: 4096,
+    lineMaxPixels: 300000,
+    rectMaxPixels: 300000,
+    shapeMaxCells: 300000,
     maxBrushSize: 16,
     eraseReward: 0.05,
     protect: { id: 'protect_pool', name: '区域保护', hours: 5, minN: 1, maxN: 100000000, divisor: 676767, baseRate: 1, rateSlope: 0.5, minRate: 0.5 },
@@ -474,7 +474,7 @@
       const tip = state.me
         ? '这片区域还是空的 —— 点击画布，落下第一颗像素'
         : '这片区域还是空的 —— 登录后点击画布，落下第一颗像素';
-      ctx.fillText(tip, W / 2, H / 2 + 16);
+      ctx.fillText(window.PW_I18N ? PW_I18N.t(tip) : tip, W / 2, H / 2 + 16);
       ctx.textAlign = 'left';
       ctx.textBaseline = 'alphabetic';
     }
@@ -640,15 +640,15 @@
   }
 
   function maxRectPixels() {
-    return (state.meta && state.meta.rectMaxPixels) || 4096;
+    return (state.meta && state.meta.rectMaxPixels) || 300000;
   }
 
   function maxShapeCells() {
-    return (state.meta && state.meta.shapeMaxCells) || 4096;
+    return (state.meta && state.meta.shapeMaxCells) || 300000;
   }
 
   function maxLineLen() {
-    return (state.meta && state.meta.lineMaxPixels) || 256;
+    return (state.meta && state.meta.lineMaxPixels) || 300000;
   }
 
   function eraseReward() {
@@ -797,7 +797,7 @@
       ctx.fillStyle = '#bae6fd';
       ctx.textAlign = 'left';
       ctx.textBaseline = 'alphabetic';
-      ctx.fillText(label, lx, ly);
+      ctx.fillText(window.PW_I18N ? PW_I18N.t(label) : label, lx, ly);
     }
     ctx.restore();
   }
@@ -845,6 +845,33 @@
       return;
     }
     const isErase = tool === 'line_erase' || tool === 'rect_erase';
+    if (plan.cells.length > 4000) {
+      // 大范围（最多 30 万格）：只画整体轮廓/色带，避免逐格绘制拖慢拖动预览
+      ctx.setLineDash([6, 4]);
+      const isLineTool2 = tool === 'line' || tool === 'line_erase';
+      if (isLineTool2) {
+        ctx.strokeStyle = isErase ? 'rgba(251, 113, 133, 0.55)' : 'rgba(94, 234, 212, 0.75)';
+        ctx.lineWidth = Math.max(2, Math.min(64, (plan.thickness || state.thickness || 1) * zoom));
+        ctx.beginPath();
+        ctx.moveTo(ax, ay);
+        ctx.lineTo(tx, ty);
+        ctx.stroke();
+      } else {
+        const lx = sxOf(Math.min(a.x, bx));
+        const ly = syOf(Math.min(a.y, by));
+        const rx = sxOf(Math.max(a.x, bx) + 1);
+        const rb = syOf(Math.max(a.y, by) + 1);
+        ctx.fillStyle = isErase ? 'rgba(251, 113, 133, 0.16)' : 'rgba(94, 234, 212, 0.14)';
+        ctx.fillRect(lx, ly, rx - lx, rb - ly);
+        ctx.strokeStyle = isErase ? 'rgba(251, 113, 133, 0.85)' : 'rgba(94, 234, 212, 0.9)';
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(lx + 0.5, ly + 0.5, Math.max(0, rx - lx - 1), Math.max(0, rb - ly - 1));
+      }
+      ctx.restore();
+      drawShapeAnchor(sxOf(a.x), syOf(a.y), zoom, '#ffffff');
+      if (hasEnd && (bx !== a.x || by !== a.y)) drawShapeAnchor(sxOf(bx), syOf(by), zoom, '#5eead4');
+      return;
+    }
     if (isErase) {
       for (const [cx, cy] of plan.cells) {
         const p = getPixelAt(cx, cy);
@@ -1296,16 +1323,19 @@
         h('button', { class: 'btn btn-ghost', type: 'button', id: 'openShopBtn', title: '商店：用积分购买护盾、屏障、线画笔等道具', onclick: openShop }, '商店'),
         h('button', { class: 'btn btn-ghost help-btn', type: 'button', onclick: openHelp }, '玩法'),
         chip,
-        h('button', { class: 'btn btn-ghost', type: 'button', onclick: logout }, '退出')
+        h('button', { class: 'btn btn-ghost', type: 'button', onclick: logout }, '退出'),
+        window.PW_I18N ? PW_I18N.langButton() : null
       );
       updatePointsUI();
       updateTaskBadge();
     } else {
       area.append(
         h('button', { class: 'btn btn-ghost help-btn', type: 'button', onclick: openHelp }, '玩法'),
-        h('button', { class: 'btn btn-primary', type: 'button', id: 'headerAuthBtn', onclick: () => openAuth('login') }, '登录 / 注册')
+        h('button', { class: 'btn btn-primary', type: 'button', id: 'headerAuthBtn', onclick: () => openAuth('login') }, '登录 / 注册'),
+        window.PW_I18N ? PW_I18N.langButton() : null
       );
     }
+    if (window.PW_I18N) PW_I18N.refresh();
   }
 
   function acceptAuth(res, message) {
@@ -2317,14 +2347,36 @@
     if (!list) return;
     const m = state.meta || FALLBACK_META;
     const regenSec = Math.round(m.regenIntervalMs / 1000);
-    const maxLine = m.lineMaxPixels || 256;
-    const maxRect = m.rectMaxPixels || 4096;
-    const maxShape = m.shapeMaxCells || 4096;
+    const maxLine = m.lineMaxPixels || 300000;
+    const maxRect = m.rectMaxPixels || 300000;
+    const maxShape = m.shapeMaxCells || 300000;
     const maxBrush = m.maxBrushSize || 16;
     const rw = formatNum(typeof m.eraseReward === 'number' ? m.eraseReward : 0.05);
     const P = m.protect || FALLBACK_META.protect;
     const ng = m.newbieGift || null;
-    const items = [
+    const isEn = !!(window.PW_I18N && PW_I18N.lang === 'en');
+    const items = isEn
+      ? [
+          `Click <b>Log in / Sign up</b> at the top right to create an account (nickname + password, <b>${m.startPoints} points</b> gift) and log in with the same nickname and password on any device; <b>accounts never expire</b>.`,
+          ...(ng && ng.cards
+            ? [
+                `<b>Newbie event</b>: new accounts immediately get <b>${ng.cards} × ${ng.hours}-hour ${ng.name || 'newbie protection card'}</b> (blocks <b>${formatInt(ng.hits)}</b> attacks each). Open "Shop → My protections", click "Use", and choose to protect all your current pixels or select an area; once active it lasts ${ng.hours} hours.`,
+              ]
+            : []),
+          `Points regenerate automatically: <b>+1 every ${regenSec} seconds</b>, cap <b>${formatInt(m.pointCap)}</b>. Offline time also accumulates up to the cap. Points can have up to two decimals (e.g. erase reward ${rw} pts/cell).`,
+          `Tasks: click <b>Tasks</b> at the top right. Daily check-in gives <b>increasing streak rewards</b> (+30 day 1, +10 each following day, max +100); daily tasks are <b>randomized every day</b> (online time, exploring new regions, inspecting pixels, palette colors) and <b>cost no points</b>; achievements also only track these free actions. Daily tasks reset at 00:00 Beijing time (UTC+8).`,
+          `Shop: spend points on items (buying costs points, <b>using costs none</b>): <b>Shield</b> (1 pt, blocks 1 attack), <b>Thick shield</b> (98 pts, blocks 100 attacks), <b>Barrier</b> (4750 pts, blocks 5000 attacks within 1 hour), <b>Line brush</b> (200 pts, one-time purchase), <b>Rect brush</b> (400 pts, one-time purchase).`,
+          `<b>Area protection</b> (custom hits in the shop): enter hits n (${P.minN} ~ ${formatInt(P.maxN)}); price = n × max(0.5, 1 − 0.5×√(n/676767)) (2 decimals). After buying, click "Use" under "My protections" to protect all your pixels or select a rectangle on the canvas; once active it lasts <b>${P.hours} hours</b> and blocks n attacks (blocked edits leave color unchanged but still cost the attacker points). Active areas show a blue dashed outline, and attacks on protected pixels consume <b>area/global protection first</b>, then barrier, then shields.`,
+          `Brush menu: the bottom-left <b>Brush</b> button opens the tool menu with Paint / Shield / Line brush / Rect brush / Line erase / Rect erase. With Line brush or Line erase selected, adjust <b>thickness</b> below the menu (1–${maxBrush} cells, square brush expands in all directions). All two-point tools work the same way: click the first point → move the mouse for a live preview → click the second point to apply; Esc or right-click cancels.`,
+          `Line / Rect brush: Line brush draws a straight line between two points (diagonals supported, centre line up to <b>${maxLine} cells</b>); Rect brush draws a rectangle from two opposite corners (up to <b>${formatInt(maxRect)} cells</b>); one stroke (including thickness expansion) covers at most <b>${formatInt(maxShape)} cells</b>. Each cell costs ${m.paintCost} pts; cells already in the target color are skipped free; protected cells are blocked (still costs 1 pt/cell).`,
+          `Erase (Line erase / Rect erase): <b>costs no points</b>; erases unprotected pixels of any player (including yourself), earning <b>+${rw} pts</b> per cell erased (up to the cap). <b>Your own pixels can be erased even with shield, barrier, area or global protection</b> (protection only blocks others); other players' protected pixels cannot be erased (shown with orange outlines in preview); empty cells are skipped. Emptied chunks disappear from the map automatically.`,
+          `Paint / recolor: clicking any pixel costs <b>${m.paintCost} pts</b>; if the target color is the same as the current one, no points are charged.`,
+          `Capture: overwrite someone else's <b>unprotected</b> pixel and it becomes yours.`,
+          `Shield: add shield layers to your own pixels, <b>${m.shieldCost} pts = 1 layer</b>, unlimited stacking; recoloring your own pixel keeps its shields and barrier.`,
+          `Blocking: editing someone's protected/shielded pixel costs the attacker ${m.paintCost} pts and consumes 1 hit of area/global protection first, then 1 barrier hit, then 1 shield layer, without changing the color; only after those run out can the pixel be captured. Capturing clears the old shields and barrier (area/global protection keeps its remaining hits).`,
+          `Canvas: <b>${formatInt(m.worldSize)} × ${formatInt(m.worldSize)}</b>, coordinates 0 ~ ${formatInt(m.worldSize - 1)}, 32 colors (16 pure + 16 light).`,
+        ]
+      : [
       `点右上角「登录 / 注册」注册账号（昵称 + 密码，送 <b>${m.startPoints} 积分</b>），之后在任何设备都能用昵称和密码登录；<b>永久有效、不会过期</b>。`,
       ...(ng && ng.cards
         ? [
@@ -2722,6 +2774,16 @@
       if (!onPixel) return `${info.name}${suffix}：把鼠标移到终点位置预览 · Esc / 右键取消`;
       const plan = planShapeCells(tool, a.x, a.y, hv.x, hv.y);
       if (plan.error) return plan.error + '（Esc / 右键取消）';
+      if (plan.cells.length > 6000) {
+        // 大范围（最多 30 万格）：不再逐格统计，避免拖动预览卡顿；实际结果以服务端结算为准
+        if (isErase) {
+          const maxReward = round2(plan.cells.length * eraseReward());
+          return `${info.name}大范围预览：${formatInt(plan.cells.length)} 格（最多 +${formatNum(maxReward)} 积分；受保护/空地跳过，以实际结算为准） · 再次点击执行`;
+        }
+        const mm = state.meta || FALLBACK_META;
+        const est = plan.cells.length * (mm.paintCost || 1);
+        return `${info.name}大范围预览：${formatInt(plan.cells.length)} 格（约 ${formatNum(est)} 积分；同色/受保护跳过，以实际结算为准） · 再次点击绘制`;
+      }
       if (isErase) {
         const an = analyzeEraseCells(plan.cells);
         if (!an.erasable && !an.blocked) return `擦除预览：${formatInt(plan.cells.length)} 格都是空地 · 点击无效果`;
@@ -3937,6 +3999,26 @@
       if (state.token) {
         refreshMe();
         scheduleTasksRefresh(0);
+      }
+    });
+  }
+
+  // 切换中 / 英文后重渲染动态界面（静态文本由 PW_I18N 的 DOM 层自动处理）
+  if (window.PW_I18N) {
+    PW_I18N.onChange(() => {
+      try {
+        renderAuthArea();
+        renderTasks();
+        renderShopIfOpen();
+        renderRules();
+        updateCostLabels();
+        updateHelpStats();
+        syncUseChip();
+        syncBrushUI();
+        updateInspector();
+        requestDraw();
+      } catch {
+        /* ignore */
       }
     });
   }

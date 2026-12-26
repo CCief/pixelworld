@@ -1477,7 +1477,7 @@ function paintShape(db, userId, shape, x1, y1, x2, y2, color, rawThickness) {
         eternalBlocked += 1;
         continue;
       }
-      ops.push({ x, y, tr });
+      ops.push({ x, y, tr, existing });
       if (tr.type === 'blocked') blocked += 1;
       if (tr.blockedBy === 'protection') protectionHits += 1;
       if (tr.tookOver) tookOver += 1;
@@ -1515,33 +1515,43 @@ function paintShape(db, userId, shape, x1, y1, x2, y2, color, rawThickness) {
     const daily = loadDaily(db, userId, dayKey(now));
     const chunkRevs = {};
     const indexEntries = [];
-    const insertStmt = db.prepare(
-      `INSERT INTO pixels(x, y, cx, cy, color, owner_id, shields, barrier, barrier_expires, updated_at, rev)
-       VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    );
-    const updateStmt = db.prepare(
-      `UPDATE pixels SET color = ?, owner_id = ?, shields = ?, barrier = ?, barrier_expires = ?, updated_at = ?, rev = ?
-       WHERE x = ? AND y = ?`
-    );
-    const blockStmt = db.prepare(
-      'UPDATE pixels SET shields = ?, barrier = ?, barrier_expires = ?, updated_at = ?, rev = ? WHERE x = ? AND y = ?'
-    );
+    const rows = []; // [x, y, cx, cy, color, ownerId, shields, barrier, barrierExpires, updatedAt, rev]
     for (const op of ops) {
       rev += 1;
       const tr = op.tr;
       const cx = Math.floor(op.x / G.CHUNK_SIZE);
       const cy = Math.floor(op.y / G.CHUNK_SIZE);
-      if (tr.type === 'placed') {
-        insertStmt.run(op.x, op.y, cx, cy, color, userId, 0, 0, 0, now, rev);
-      } else if (tr.type === 'blocked') {
-        blockStmt.run(tr.shields, tr.barrier, tr.barrierExpires, now, rev, op.x, op.y);
-      } else {
-        updateStmt.run(color, userId, tr.shields, tr.barrier, tr.barrierExpires, now, rev, op.x, op.y);
-      }
+      const finalColor = tr.type === 'blocked' ? op.existing.color : color;
+      const finalOwner = tr.type === 'blocked' ? op.existing.owner_id : userId;
+      rows.push([op.x, op.y, cx, cy, finalColor, finalOwner, tr.shields, tr.barrier, tr.barrierExpires, now, rev]);
       const k = cx + ',' + cy;
       chunkRevs[k] = Math.max(chunkRevs[k] || 0, rev);
       indexEntries.push([cx, cy, rev]);
       applyPaintStats(stats, daily, tr, color);
+    }
+    // 批量 upsert：单次可达 30 万格，逐行写实测要几十秒；这里每 500 行合并成一条语句
+    const ROW_PLACEHOLDERS = '(?,?,?,?,?,?,?,?,?,?,?)';
+    const UPSERT_TAIL =
+      ' ON CONFLICT(x,y) DO UPDATE SET color = excluded.color, owner_id = excluded.owner_id, shields = excluded.shields, barrier = excluded.barrier, barrier_expires = excluded.barrier_expires, updated_at = excluded.updated_at, rev = excluded.rev';
+    const BATCH_ROWS = 500;
+    const stmtCache = new Map();
+    for (let i = 0; i < rows.length; i += BATCH_ROWS) {
+      const part = rows.slice(i, i + BATCH_ROWS);
+      let stmt = stmtCache.get(part.length);
+      if (!stmt) {
+        stmt = db.prepare(
+          'INSERT INTO pixels(x, y, cx, cy, color, owner_id, shields, barrier, barrier_expires, updated_at, rev) VALUES ' +
+            new Array(part.length).fill(ROW_PLACEHOLDERS).join(', ') +
+            UPSERT_TAIL
+        );
+        stmtCache.set(part.length, stmt);
+      }
+      const flat = new Array(part.length * 11);
+      for (let j = 0; j < part.length; j++) {
+        const r = part[j];
+        for (let q = 0; q < 11; q++) flat[j * 11 + q] = r[q];
+      }
+      stmt.run(...flat);
     }
     persistDirtyProtections(db, protections);
     touchChunkIndex(db, indexEntries, now);
@@ -1550,7 +1560,43 @@ function paintShape(db, userId, shape, x1, y1, x2, y2, color, rawThickness) {
     saveStats(db, stats, now);
     saveDaily(db, daily);
 
-    const pixels = ops.map((op) => fetchPixelDto(db, op.x, op.y));
+    // 直接用本次写入结果拼像素 DTO（一次笔划最多 30 万格，避免再逐格查库拖慢响应）
+    const nameCache = new Map([[Number(userId), user.username]]);
+    const nameStmt = db.prepare('SELECT username FROM users WHERE id = ?');
+    const ownerNameOf = (id) => {
+      const key = Number(id);
+      if (nameCache.has(key)) return nameCache.get(key);
+      const r = nameStmt.get(key);
+      const name = r ? r.username : '';
+      nameCache.set(key, name);
+      return name;
+    };
+    const pixels = ops.map((op) => {
+      const tr = op.tr;
+      if (tr.type === 'blocked') {
+        const ex = op.existing;
+        return {
+          x: op.x,
+          y: op.y,
+          color: ex.color,
+          shields: tr.shields,
+          barrier: tr.barrier,
+          barrierExpires: tr.barrierExpires,
+          ownerId: Number(ex.owner_id),
+          ownerName: ownerNameOf(ex.owner_id),
+        };
+      }
+      return {
+        x: op.x,
+        y: op.y,
+        color,
+        shields: tr.shields,
+        barrier: tr.barrier,
+        barrierExpires: tr.barrierExpires,
+        ownerId: Number(userId),
+        ownerName: user.username,
+      };
+    });
     return {
       type: shape,
       thickness,

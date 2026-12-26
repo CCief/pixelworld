@@ -156,11 +156,11 @@ const SHOP_ITEMS = [
 // 线画笔 / 线擦除：粗细上限（1~16 格）
 const MAX_BRUSH_SIZE = 16;
 // 直线两端点之间最长格数（中心线，不含粗细扩展）
-const MAX_LINE_PIXELS = 256;
+const MAX_LINE_PIXELS = 300_000;
 // 面画笔 / 面擦除：一个矩形最多覆盖的格数
-const MAX_RECT_PIXELS = 4096;
-// 任意一次笔划（含粗细扩展、矩形）实际涉及的最多不同格子数
-const MAX_SHAPE_CELLS = 4096;
+const MAX_RECT_PIXELS = 300_000;
+// 任意一次笔划（含粗细扩展、矩形）实际涉及的最多不同格子数：30 万像素
+const MAX_SHAPE_CELLS = 300_000;
 // 擦除：每擦掉 1 个无保护像素奖励的积分（不消耗积分；受保护的像素无法擦除）
 const ERASE_REWARD = 0.05;
 
